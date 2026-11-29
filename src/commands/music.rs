@@ -17,6 +17,12 @@ fn http_client(ctx: &Context<'_>) -> reqwest::Client {
     ctx.data().http_client.clone()
 }
 
+#[derive(Clone)]
+struct TrackMeta {
+    title: String,
+    duration: Duration,
+}
+
 #[poise::command(slash_command, guild_only)]
 /// Play a song from a YouTube URL or search query
 pub async fn play(
@@ -45,7 +51,8 @@ pub async fn play(
     let handler_lock = match manager.join(guild_id, channel_id).await {
         Ok(handler) => handler,
         Err(e) => {
-            ctx.say(format!("Failed to join voice channel: {e}"))
+            tracing::error!("Failed to join voice channel: {e:?}");
+            ctx.say(format!("Failed to join voice channel: {e}. Details: {e:?}"))
                 .await?;
             return Ok(());
         }
@@ -82,13 +89,14 @@ pub async fn play(
     let url = aux.source_url.clone().unwrap_or(query.clone());
     let duration = aux.duration.unwrap_or_default();
 
+    let meta = TrackMeta {
+        title: title.clone(),
+        duration,
+    };
+
     let mut handler = handler_lock.lock().await;
-    let track = handler.enqueue_input(source.into()).await;
-    {
-        let mut map = track.typemap().write().await;
-        map.insert::<TrackTitleKey>(title.clone());
-        map.insert::<TrackDurationKey>(duration);
-    }
+    let track = songbird::tracks::Track::new_with_data(source.into(), Arc::new(meta));
+    handler.enqueue(track).await;
 
     let position = handler.queue().len();
     let duration_str = if duration.is_zero() {
@@ -221,18 +229,13 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
     let mut lines = Vec::new();
     for (idx, track) in current_queue.iter().take(10).enumerate() {
         let info = track.get_info().await.ok();
-        let map = track.typemap().read().await;
-        let title = map
-            .get::<TrackTitleKey>()
-            .cloned()
-            .unwrap_or_else(|| "Unknown title".to_string());
-        let duration = map
-            .get::<TrackDurationKey>()
-            .copied()
-            .filter(|d| !d.is_zero())
-            .map(format_duration)
-            .unwrap_or_else(|| "?".to_string());
-        drop(map);
+        let meta = track.data::<TrackMeta>();
+        let title = &meta.title;
+        let duration = if meta.duration.is_zero() {
+            "?".to_string()
+        } else {
+            format_duration(meta.duration)
+        };
 
         let prefix = match (idx, info.as_ref().map(|i| i.playing.clone())) {
             (0, Some(PlayMode::Play)) => "▶️",
@@ -286,16 +289,6 @@ fn format_duration(d: Duration) -> String {
     } else {
         format!("{m}:{s:02}")
     }
-}
-
-pub struct TrackTitleKey;
-impl serenity::prelude::TypeMapKey for TrackTitleKey {
-    type Value = String;
-}
-
-pub struct TrackDurationKey;
-impl serenity::prelude::TypeMapKey for TrackDurationKey {
-    type Value = Duration;
 }
 
 struct TrackEndNotifier {

@@ -8,13 +8,14 @@
 - Runtime de OCI: `yt-dlp` standalone, `deno`, `bgutil-pot` y plugin de PO token.
 - Cloudflare WARP en modo proxy local para la salida de `yt-dlp`.
 - `YTDLP_PROXY` opcional para que el client HTTP de Songbird descargue el stream por el mismo proxy.
+- `/play` hace una sola extracción de `yt-dlp` y reutiliza URL/headers para crear el stream; se registra `elapsed_ms`.
 
 ## Hallazgos
 1. La IP de datacenter de OCI dispara el bot-check de YouTube: `LOGIN_REQUIRED` y `Sign in to confirm you’re not a bot`.
 2. El PO provider era detectado (`[pot] PO Token Providers: ...`) pero no generaba tokens: el bloqueo ocurría antes de necesitarlos.
 3. Con WARP, `yt-dlp` ya obtenía el título, pero el audio fallaba con `403 Forbidden`. Causa: Songbird descarga el stream con su propio `reqwest::Client`, no con `yt-dlp` ni `ffmpeg`.
 4. `YTDLP_PROXY=socks5h://127.0.0.1:40000` corrigió el `403`. En local, sin la variable, el comportamiento no cambia.
-5. `/play` ejecuta `yt-dlp` **dos veces**: `aux_metadata()` para el mensaje y `create_async()` al preparar el track. Esto explica la latencia observada (~10-20 s).
+5. Antes, `/play` ejecutaba `yt-dlp` **dos veces**: `aux_metadata()` para el mensaje y `create_async()` al preparar el track. Ahora se hace un solo `query(1)` y se reutiliza el resultado.
 6. La demora restante viene del JS challenge con `deno`, la generación del PO token y el salto extra por WARP.
 
 ## Contras
@@ -33,10 +34,11 @@
 - `--proxy socks5h://127.0.0.1:40000` en `/etc/yt-dlp.conf`.
 - `build_http_client()` en `src/main.rs` + `YTDLP_PROXY` en el override de systemd.
 - Documentación y procedimiento operativo en `.opencode/skills/yt-dlp-warp-proxy/SKILL.md`.
+- Refactor de `/play` para una sola extracción de `yt-dlp` y construcción directa de `HttpRequest`/`HlsRequest`.
 
 ## Próximo
-- Promover `dev` → `main` con el commit `9455f19` (el fix de WARP aún no está en `main`).
-- Refactorizar `/play` para una sola llamada a `yt-dlp`: usar `query(1)` y construir el stream desde ese resultado.
+- Promover `dev` → `main` con el fix de WARP, la documentación y la extracción única (el fix aún no está en `main`).
+- Validar en producción que la latencia de `/play` bajó con la extracción única.
 - Probar `player_client=web` / `web_safari` para reducir latencia sin perder PO token; no aplicar global hasta validar con varios videos.
 - Añadir `warp-proxy.service` para reconectar WARP automáticamente tras reboot.
 - Medir tiempo de extracción con `time sudo -u discordbot yt-dlp -j ...` antes y después de cada optimización.

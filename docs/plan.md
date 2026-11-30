@@ -31,8 +31,9 @@ Estado: fases 1-5 completadas; fase 6 en curso.
 - [x] Cloudflare WARP en modo proxy local (puerto `40000`) para salida de `yt-dlp`.
 - [x] `YTDLP_PROXY` opcional para el client de streams de Songbird (commit `9455f19`, PR #4).
 - [x] Documentación actualizada: `docs/runtime-notes.md` y skill `.opencode/skills/yt-dlp-warp-proxy/`.
-- [ ] Promover `dev` → `main` con el fix de WARP (`main` en `01ba45d`, `dev` en `98171fd`).
-- [ ] Eliminar la doble ejecución de `yt-dlp` por `/play` (`aux_metadata()` + `create_async()`).
+- [ ] Promover `dev` → `main` con WARP, documentación y extracción única (`main` en `01ba45d`, `dev` en `c5ea785` + fix pendiente de commit).
+- [x] Eliminar la doble ejecución de `yt-dlp` por `/play`; ahora se hace un solo `query(1)` y se reutilizan URL/headers (`src/commands/music.rs`).
+- [x] Registrar `elapsed_ms` de la extracción de metadatos en los logs.
 - [ ] Evaluar fijar `player_client` para reducir latencia sin perder PO token.
 - [ ] Añadir `warp-proxy.service` para reconectar WARP tras reboot.
 - [ ] Medir latencia antes/después de las optimizaciones.

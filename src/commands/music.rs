@@ -4,7 +4,8 @@ use std::time::Duration;
 use poise::serenity_prelude as serenity;
 use serenity::async_trait;
 use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
-use songbird::input::{AuxMetadata, Compose, YoutubeDl};
+use songbird::input::metadata::YoutubeDlOutput;
+use songbird::input::{AuxMetadata, HlsRequest, HttpRequest, Input, YoutubeDl};
 use songbird::tracks::PlayMode;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -21,6 +22,29 @@ fn http_client(ctx: &Context<'_>) -> reqwest::Client {
 struct TrackMeta {
     title: String,
     duration: Duration,
+}
+
+fn build_stream_input(client: reqwest::Client, result: &YoutubeDlOutput) -> Input {
+    let mut headers = reqwest::header::HeaderMap::new();
+
+    if let Some(map) = &result.http_headers {
+        for (key, value) in map {
+            if let (Ok(name), Ok(header_value)) = (
+                reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                headers.insert(name, header_value);
+            }
+        }
+    }
+
+    if result.protocol.as_deref() == Some("m3u8_native") {
+        return HlsRequest::new_with_headers(client, result.url.clone(), headers).into();
+    }
+
+    let mut request = HttpRequest::new_with_headers(client, result.url.clone(), headers);
+    request.content_length = result.filesize;
+    request.into()
 }
 
 #[poise::command(slash_command, guild_only)]
@@ -79,7 +103,16 @@ pub async fn play(
         YoutubeDl::new_search(http_client(&ctx), query.clone())
     };
 
-    let aux: AuxMetadata = source.aux_metadata().await.unwrap_or_default();
+    let query_started = std::time::Instant::now();
+    let mut results = source.query(1).await?;
+    info!(
+        elapsed_ms = query_started.elapsed().as_millis() as u64,
+        "yt-dlp metadata resolved"
+    );
+    let result = results
+        .pop()
+        .ok_or("No results found for the provided query")?;
+    let aux: AuxMetadata = result.as_aux_metadata();
 
     let title = aux
         .title
@@ -94,8 +127,10 @@ pub async fn play(
         duration,
     };
 
+    let input = build_stream_input(http_client(&ctx), &result);
+
     let mut handler = handler_lock.lock().await;
-    let track = songbird::tracks::Track::new_with_data(source.into(), Arc::new(meta));
+    let track = songbird::tracks::Track::new_with_data(input, Arc::new(meta));
     handler.enqueue(track).await;
 
     let position = handler.queue().len();

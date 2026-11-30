@@ -1,32 +1,45 @@
 # Infraestructura y Despliegue
 
-Estado actual de la infraestructura (extraído del antiguo `PLAN.md`).
+Estado actual de la infraestructura en producción. Procedimientos operativos: `docs/runtime-notes.md` y `.opencode/skills/yt-dlp-warp-proxy/SKILL.md`.
 
 ## Servidor (Oracle Cloud — Ubuntu 22.04)
-- VM: `VM.Standard.E2.1.Micro` (1/8 OCPU AMD, 1 GB RAM física + 2 GB Swap).
-- **Swap:** `/swapfile` de 2 GB, `vm.swappiness=10`, persistente en `/etc/fstab`.
-- **Dependencias de audio:**
-  - `ffmpeg` instalado vía `apt`.
-  - `yt-dlp` instalado desde GitHub Releases en `/usr/local/bin/yt-dlp` (ejecutable), con cron semanal: `0 4 * * 1 /usr/local/bin/yt-dlp -U`.
-- **Usuario y directorios:**
-  - Usuario de sistema sin login: `discordbot`.
-  - Ruta de despliegue: `/opt/discordbot/app/` (permisos `775`, grupo `discordbot`, `ubuntu` pertenece a `discordbot`).
-  - Archivo de entorno: `/opt/discordbot/app/.env` (`chmod 600`, dueño `discordbot:discordbot`) con `DISCORD_TOKEN` y `RUST_LOG=info`.
-- **Servicio systemd (`discord-bot.service`):**
-  - Archivo: `/etc/systemd/system/discord-bot.service`.
-  - Ejecuta `/opt/discordbot/app/bot` como `discordbot`, con `EnvironmentFile=/opt/discordbot/app/.env`.
-  - Límites: `MemoryMax=450M`, `Restart=always`, `RestartSec=5`.
-  - Nota: aún no habilitado/iniciado; esperar primer despliegue del binario.
-- **Permisos CI/CD:**
-  - `/etc/sudoers.d/discordbot`: permite a `ubuntu` ejecutar `sudo /usr/bin/systemctl restart discord-bot` sin contraseña.
+- VM: `VM.Standard.E2.1.Micro` (1/8 OCPU AMD, 1 GB RAM física + 2 GB swap).
+- Swap: `/swapfile` de 2 GB, `vm.swappiness=10`, persistente en `/etc/fstab`.
+- Usuario de sistema sin login: `discordbot`.
+- Despliegue: `/opt/discordbot/app/` (grupo `discordbot`, `ubuntu` pertenece al grupo).
+- Entorno: `/opt/discordbot/app/.env` (`chmod 600`) con `DISCORD_TOKEN` y `RUST_LOG=info`.
+
+### Audio y anti-bot
+- `ffmpeg` instalado vía `apt`.
+- `yt-dlp` standalone en `/usr/local/bin/yt-dlp` (evita Python 3.10); cron semanal `0 4 * * 1 /usr/local/bin/yt-dlp -U`.
+- `deno` en `/usr/local/bin/deno` como JS runtime.
+- `bgutil-pot` v0.8.1: servicio `bgutil-pot` en `127.0.0.1:4416`; plugin en `/opt/discordbot/yt-dlp-plugins/`.
+- Cloudflare WARP en modo proxy local, puerto `40000`, verificado con `warp=on`. Nunca en modo túnel global.
+- `/etc/yt-dlp.conf`:
+
+```text
+--plugin-dirs /opt/discordbot/yt-dlp-plugins
+--js-runtimes deno:/usr/local/bin/deno
+--proxy socks5h://127.0.0.1:40000
+```
+
+### Servicio systemd
+- Unidad: `/etc/systemd/system/discord-bot.service`, activa y habilitada.
+- Ejecuta `/opt/discordbot/app/bot` como `discordbot` con `EnvironmentFile=/opt/discordbot/app/.env`.
+- Límites: `MemoryMax=450M`, `Restart=always`, `RestartSec=5`.
+- Override (`systemctl edit discord-bot`): `Environment=YTDLP_PROXY=socks5h://127.0.0.1:40000`.
+- `/etc/sudoers.d/discordbot`: permite a `ubuntu` ejecutar `sudo /usr/bin/systemctl restart discord-bot` sin contraseña.
 
 ## CI/CD (GitHub Actions)
-- Workflow previsto: `.github/workflows/deploy.yml` en `ubuntu-22.04`.
-- Trigger: alinear con el flujo de ramas acordado (`main` protegida, trabajo vía `dev` / `feature/*`).
-- Pasos previstos: cache `Swatinem/rust-cache@v2`, `cargo build --release`, SCP del binario a `/opt/discordbot/app/bot.new`, intercambio atómico y `sudo systemctl restart discord-bot`.
+- Workflow real: `.github/workflows/deploy.yml`.
+- Trigger: `push` a `main` y `workflow_dispatch`; concurrencia `deploy-production` sin cancelar en progreso.
+- Runner `ubuntu-22.04`, `Swatinem/rust-cache@v2`, `cargo build --release`.
+- SCP a `/opt/discordbot/app`, intercambio atómico a `/opt/discordbot/app/bot` y `systemctl restart discord-bot`.
 - Secretos requeridos: `OCI_HOST`, `OCI_USER`, `OCI_SSH_KEY`.
 
-## Puesta en producción (primera vez)
-- Editar `/opt/discordbot/app/.env` con el token real de Discord.
-- Ejecutar: `sudo systemctl enable --now discord-bot`.
-- Auditar: `systemctl status discord-bot` y `free -h`.
+## Verificación rápida
+`systemctl status discord-bot`
+`sudo journalctl -u discord-bot -n 100 --no-pager`
+`sudo warp-cli status`
+`curl -x socks5h://127.0.0.1:40000 https://cloudflare.com/cdn-cgi/trace | grep "^warp="`
+`sudo systemctl show discord-bot -p Environment | tr " " "\n" | grep YTDLP_PROXY`

@@ -1,35 +1,38 @@
 # Roadmap de Implementación
 
-## Fase 1: Inicialización del Proyecto en Windows (Local)
-- [ ] Inicializar proyecto Cargo (`cargo init --name discord-music-bot`).
-- [ ] Configurar `Cargo.toml` con dependencias (`poise`, `serenity`, `songbird`, `tokio`, `dotenvy`, `tracing`, `tracing-subscriber`, `reqwest` con `rustls-tls`) y perfil `[profile.release]` optimizado (`lto = "thin"`, `codegen-units = 1`, `strip = true`).
-- [ ] Crear `.gitignore` (`/target`, `.env`) y `.env.example` (`DISCORD_TOKEN=`, `RUST_LOG=info`).
-- [ ] Verificar que `ffmpeg` y `yt-dlp` estén disponibles en el `PATH` de Windows para pruebas locales.
+Estado: fases 1-5 completadas; fase 6 en curso.
 
-## Fase 2: Implementación del Core del Bot (`src/`)
-- [ ] Estructurar módulos limpios:
-  - `src/main.rs`: Inicialización de `tracing`, carga de `.env`, configuración de intents (`GUILDS`, `GUILD_VOICE_STATES`), registro de `songbird` en el cliente de `serenity` y manejo de apagado limpio (`Ctrl+C` / `SIGTERM`).
-  - `src/commands/mod.rs` y comandos de voz:
-    - `/play <query_o_url>`: Conectar al canal de voz del usuario, resolver búsqueda o URL vía `songbird::input::YoutubeDl`, encolar pista y mostrar feedback con metadatos (título, duración, thumbnail).
-    - `/skip`: Saltar la canción actual.
-    - `/stop`: Detener reproducción, vaciar cola y desconectar del canal de voz (liberando RAM de subprocesos `ffmpeg`/`yt-dlp` inmediatamente).
-    - `/pause` y `/resume`: Control de reproducción.
-    - `/queue`: Listar las pistas en espera.
-- [ ] Implementar desconexión automática por inactividad (ej. si el bot queda solo en el canal de voz o sin reproducir durante 3 minutos) para liberar memoria RAM en la VM.
+## Fase 1: Inicialización del Proyecto en Windows (Local) ✅
+- [x] Proyecto Cargo `discord-music-bot` con `Cargo.toml` y perfil release (`lto = "thin"`, `codegen-units = 1`, `strip = true`).
+- [x] `.gitignore` (`/target`, `.env`) y `.env.example` (`DISCORD_TOKEN`, `RUST_LOG`, `YTDLP_PROXY`).
+- [x] `ffmpeg` y `yt-dlp` verificados en el `PATH` de Windows.
 
-## Fase 3: Pruebas Locales en Windows
-- [ ] Ejecutar `cargo check` y `cargo clippy`.
-- [ ] Probar ejecución local con `cargo run` contra un servidor de pruebas en Discord: verificar unión a voz, búsqueda por texto, URL directa de YouTube, cola de varias canciones y liberación de procesos hijos (`ffmpeg.exe` / `yt-dlp.exe`) al hacer `/stop`.
+## Fase 2: Implementación del Core del Bot (`src/`) ✅
+- [x] `src/main.rs`: `tracing`, `.env`, intents `GUILDS`/`GUILD_VOICE_STATES`, `songbird` y apagado limpio.
+- [x] Comandos `/play`, `/skip`, `/stop`, `/pause`, `/resume` y `/queue`.
+- [x] `Track::new_with_data` + `TrackMeta` para título/duración.
+- [x] Desconexión automática por inactividad (3 min) para liberar RAM.
 
-## Fase 4: Pipeline CI/CD con GitHub Actions
-- [ ] Crear `.github/workflows/deploy.yml` ejecutándose en `ubuntu-22.04` (alinear trigger con el flujo de ramas acordado: `main` protegida, integración vía `dev`).
-  - Cachear dependencias con `Swatinem/rust-cache@v2`.
-  - Compilar `cargo build --release`.
-  - Transferir `target/release/discord-music-bot` a `/opt/discordbot/app/bot.new` vía `appleboy/scp-action`.
-  - Ejecutar intercambio atómico (`mv /opt/discordbot/app/bot.new /opt/discordbot/app/bot && chmod +x /opt/discordbot/app/bot`) y reiniciar (`sudo systemctl restart discord-bot`) vía `appleboy/ssh-action`.
-- [ ] Configurar secretos en el repositorio de GitHub (`OCI_HOST`, `OCI_USER`, `OCI_SSH_KEY`).
+## Fase 3: Pruebas Locales en Windows ✅
+- [x] `cargo fmt --check`, `cargo check`, `cargo clippy -- -D warnings`.
+- [x] Pruebas manuales en Discord: unión a voz, URL, búsqueda, cola y `/stop`.
 
-## Fase 5: Puesta en Producción
-- [ ] Hacer push/merge según el flujo acordado y verificar el despliegue exitoso en GitHub Actions.
-- [ ] En la VM de Oracle Cloud, editar `/opt/discordbot/app/.env` con el token real de Discord.
-- [ ] Ejecutar por única vez `sudo systemctl enable --now discord-bot` y auditar consumo con `systemctl status discord-bot` y `free -h`.
+## Fase 4: Pipeline CI/CD con GitHub Actions ✅
+- [x] `.github/workflows/deploy.yml`: trigger `push` a `main` + `workflow_dispatch`, concurrency `deploy-production`.
+- [x] Runner `ubuntu-22.04`, cache, `cargo build --release`, SCP y restart atómico.
+- [x] Secretos `OCI_HOST`, `OCI_USER`, `OCI_SSH_KEY` configurados.
+
+## Fase 5: Puesta en Producción ✅
+- [x] Deploy verificado desde GitHub Actions.
+- [x] Servicio `discord-bot` activo/enabled con `EnvironmentFile` y `MemoryMax=450M`.
+- [x] Runtime OCI saneado: `yt-dlp` standalone, `deno`, `bgutil-pot` y plugin de PO token.
+
+## Fase 6: Ajustes post-producción (en curso)
+- [x] Cloudflare WARP en modo proxy local (puerto `40000`) para salida de `yt-dlp`.
+- [x] `YTDLP_PROXY` opcional para el client de streams de Songbird (commit `9455f19`, PR #4).
+- [x] Documentación actualizada: `docs/runtime-notes.md` y skill `.opencode/skills/yt-dlp-warp-proxy/`.
+- [ ] Promover `dev` → `main` con el fix de WARP (`main` en `01ba45d`, `dev` en `98171fd`).
+- [ ] Eliminar la doble ejecución de `yt-dlp` por `/play` (`aux_metadata()` + `create_async()`).
+- [ ] Evaluar fijar `player_client` para reducir latencia sin perder PO token.
+- [ ] Añadir `warp-proxy.service` para reconectar WARP tras reboot.
+- [ ] Medir latencia antes/después de las optimizaciones.

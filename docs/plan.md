@@ -34,6 +34,6 @@ Estado: fases 1-5 completadas; fase 6 en curso.
 - [ ] Promover `dev` → `main` con WARP, documentación y extracción única (`main` en `01ba45d`, `dev` en `c5ea785` + fix pendiente de commit).
 - [x] Eliminar la doble ejecución de `yt-dlp` por `/play`; ahora se hace un solo `query(1)` y se reutilizan URL/headers (`src/commands/music.rs`).
 - [x] Registrar `elapsed_ms` de la extracción de metadatos en los logs.
-- [ ] Evaluar fijar `player_client` para reducir latencia sin perder PO token.
+- [x] Fijar `youtube:player_client=visionos` en `/etc/yt-dlp.conf`: sin JS challenge ni PO token, extracción de ~6-7 s (antes ~16-18 s). Fallback a clientes default en el código.
 - [ ] Añadir `warp-proxy.service` para reconectar WARP tras reboot.
 - [ ] Medir latencia antes/después de las optimizaciones.

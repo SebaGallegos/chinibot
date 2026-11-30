@@ -13,6 +13,19 @@ pub struct Data {
     pub http_client: reqwest::Client,
 }
 
+fn build_http_client() -> Result<reqwest::Client, Error> {
+    let mut builder = reqwest::Client::builder();
+
+    if let Ok(proxy) = std::env::var("YTDLP_PROXY") {
+        let proxy = proxy.trim();
+        if !proxy.is_empty() {
+            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+        }
+    }
+
+    Ok(builder.build()?)
+}
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -44,7 +57,7 @@ async fn main() {
                 poise::builtins::register_globally(ctx, &framework.options().commands).await?;
                 info!("Logged in as {}", ready.user.name);
                 Ok(Data {
-                    http_client: reqwest::Client::new(),
+                    http_client: build_http_client()?,
                 })
             })
         })

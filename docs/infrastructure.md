@@ -21,6 +21,7 @@ Estado actual de la infraestructura en producción. Procedimientos operativos: `
 --plugin-dirs /opt/discordbot/yt-dlp-plugins
 --js-runtimes deno:/usr/local/bin/deno
 --proxy socks5h://127.0.0.1:40000
+--extractor-args "youtube:player_client=visionos"
 ```
 
 ### Servicio systemd

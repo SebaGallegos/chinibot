@@ -24,6 +24,14 @@ struct TrackMeta {
     duration: Duration,
 }
 
+fn ytdlp_source(client: reqwest::Client, query: &str, is_link: bool) -> YoutubeDl<'static> {
+    if is_link {
+        YoutubeDl::new(client, query.to_string())
+    } else {
+        YoutubeDl::new_search(client, query.to_string())
+    }
+}
+
 fn build_stream_input(client: reqwest::Client, result: &YoutubeDlOutput) -> Input {
     let mut headers = reqwest::header::HeaderMap::new();
 
@@ -97,14 +105,31 @@ pub async fn play(
         );
     }
 
-    let mut source = if is_url(&query) {
-        YoutubeDl::new(http_client(&ctx), query.clone())
-    } else {
-        YoutubeDl::new_search(http_client(&ctx), query.clone())
-    };
+    let is_link = is_url(&query);
+    let mut source = ytdlp_source(http_client(&ctx), &query, is_link);
 
     let query_started = std::time::Instant::now();
-    let mut results = source.query(1).await?;
+    let mut results = match source.query(1).await {
+        Ok(results) => results,
+        Err(err) => {
+            warn!(
+                error = ?err,
+                elapsed_ms = query_started.elapsed().as_millis() as u64,
+                "yt-dlp extraction failed with configured clients; retrying with default clients"
+            );
+            let retry_started = std::time::Instant::now();
+            let mut retry = ytdlp_source(http_client(&ctx), &query, is_link).user_args(vec![
+                "--extractor-args".to_string(),
+                "youtube:player_client=default,-visionos".to_string(),
+            ]);
+            let results = retry.query(1).await?;
+            info!(
+                elapsed_ms = retry_started.elapsed().as_millis() as u64,
+                "yt-dlp metadata resolved with fallback clients"
+            );
+            results
+        }
+    };
     info!(
         elapsed_ms = query_started.elapsed().as_millis() as u64,
         "yt-dlp metadata resolved"

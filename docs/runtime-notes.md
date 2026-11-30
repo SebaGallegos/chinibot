@@ -16,7 +16,8 @@
 3. Con WARP, `yt-dlp` ya obtenía el título, pero el audio fallaba con `403 Forbidden`. Causa: Songbird descarga el stream con su propio `reqwest::Client`, no con `yt-dlp` ni `ffmpeg`.
 4. `YTDLP_PROXY=socks5h://127.0.0.1:40000` corrigió el `403`. En local, sin la variable, el comportamiento no cambia.
 5. Antes, `/play` ejecutaba `yt-dlp` **dos veces**: `aux_metadata()` para el mensaje y `create_async()` al preparar el track. Ahora se hace un solo `query(1)` y se reutiliza el resultado.
-6. La demora restante viene del JS challenge con `deno`, la generación del PO token y el salto extra por WARP.
+6. La demora restante venía del JS challenge con `deno` (9,7 s de 20 s) que dispara `tv_samsung`, el primer cliente del default set de `yt-dlp`. WARP y `bgutil-pot` no eran el cuello de botella (`warp=on`, 158-902 ms por request).
+7. `visionos` es un cliente JSLESS: no usa `deno` ni PO token y entrega audio opus (~135 kbps, formato 251, `https`). Con `player_client=visionos` la extracción bajó a ~6-7 s.
 
 ## Contras
 - WARP no es un proxy residencial: no permite elegir país, puede cambiar de IP y su uso masivo es sensible a ToS.
@@ -35,10 +36,13 @@
 - `build_http_client()` en `src/main.rs` + `YTDLP_PROXY` en el override de systemd.
 - Documentación y procedimiento operativo en `.opencode/skills/yt-dlp-warp-proxy/SKILL.md`.
 - Refactor de `/play` para una sola extracción de `yt-dlp` y construcción directa de `HttpRequest`/`HlsRequest`.
+- `player_client=visionos` en `/etc/yt-dlp.conf` para evitar el JS challenge de `tv_samsung`.
+- Fallback en `src/commands/music.rs`: si `visionos` falla, reintenta con `player_client=default,-visionos`.
 
 ## Próximo
 - Promover `dev` → `main` con el fix de WARP, la documentación y la extracción única (el fix aún no está en `main`).
 - Validar en producción que la latencia de `/play` bajó con la extracción única.
-- Probar `player_client=web` / `web_safari` para reducir latencia sin perder PO token; no aplicar global hasta validar con varios videos.
+- Validar `visionos` con videos "made for kids" o con edad restringida (el fallback los cubre, pero es más lento).
+- Evaluar cachear la URL resuelta por video (~1 h) para repeticiones.
 - Añadir `warp-proxy.service` para reconectar WARP automáticamente tras reboot.
 - Medir tiempo de extracción con `time sudo -u discordbot yt-dlp -j ...` antes y después de cada optimización.

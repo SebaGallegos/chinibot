@@ -1,16 +1,38 @@
 mod commands;
+mod playlist;
+mod ytdlp;
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use poise::serenity_prelude as serenity;
 use songbird::SerenityInit;
+use tokio::sync::Mutex;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Context<'a> = poise::Context<'a, Data, Error>;
 
+pub type Playlists = Arc<Mutex<HashMap<serenity::GuildId, Arc<playlist::GuildPlaylist>>>>;
+
 #[derive(Clone)]
 pub struct Data {
     pub http_client: reqwest::Client,
+    pub playlists: Playlists,
+}
+
+impl Data {
+    pub async fn playlist_state(
+        &self,
+        guild_id: serenity::GuildId,
+    ) -> Arc<playlist::GuildPlaylist> {
+        let mut playlists = self.playlists.lock().await;
+        playlists
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(playlist::GuildPlaylist::new()))
+            .clone()
+    }
 }
 
 fn build_http_client() -> Result<reqwest::Client, Error> {
@@ -58,6 +80,7 @@ async fn main() {
                 info!("Logged in as {}", ready.user.name);
                 Ok(Data {
                     http_client: build_http_client()?,
+                    playlists: Arc::new(Mutex::new(HashMap::new())),
                 })
             })
         })

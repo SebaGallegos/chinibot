@@ -111,8 +111,14 @@ impl From<serde_json::Error> for YtdlpError {
     }
 }
 
+#[derive(Debug)]
+pub struct Extraction<T> {
+    pub output: T,
+    pub used_fallback: bool,
+}
+
 /// Resolves a URL or a `ytsearchN:` target into audio stream metadata.
-pub async fn resolve(target: &str) -> Result<YoutubeDlOutput, YtdlpError> {
+pub async fn resolve(target: &str) -> Result<Extraction<YoutubeDlOutput>, YtdlpError> {
     let args = vec![
         "-j".to_string(),
         "--no-playlist".to_string(),
@@ -121,12 +127,18 @@ pub async fn resolve(target: &str) -> Result<YoutubeDlOutput, YtdlpError> {
         target.to_string(),
     ];
 
-    let stdout = run_with_fallback(args).await?;
-    parse_single(&stdout)
+    let (stdout, used_fallback) = run_with_fallback(args).await?;
+    Ok(Extraction {
+        output: parse_single(&stdout)?,
+        used_fallback,
+    })
 }
 
 /// Reads up to `max_entries` entries of a playlist without resolving streams.
-pub async fn flat_playlist(url: &str, max_entries: usize) -> Result<FlatPlaylist, YtdlpError> {
+pub async fn flat_playlist(
+    url: &str,
+    max_entries: usize,
+) -> Result<Extraction<FlatPlaylist>, YtdlpError> {
     let limit = max_entries.clamp(1, 100);
     let args = vec![
         "-J".to_string(),
@@ -138,15 +150,18 @@ pub async fn flat_playlist(url: &str, max_entries: usize) -> Result<FlatPlaylist
         url.to_string(),
     ];
 
-    let stdout = run_with_fallback(args).await?;
-    parse_flat_playlist(&stdout)
+    let (stdout, used_fallback) = run_with_fallback(args).await?;
+    Ok(Extraction {
+        output: parse_flat_playlist(&stdout)?,
+        used_fallback,
+    })
 }
 
 /// Runs yt-dlp and retries with the default clients when the configured
 /// extractor client (e.g. `visionos`) fails.
-async fn run_with_fallback(args: Vec<String>) -> Result<Vec<u8>, YtdlpError> {
+async fn run_with_fallback(args: Vec<String>) -> Result<(Vec<u8>, bool), YtdlpError> {
     match run(&args).await {
-        Ok(stdout) => Ok(stdout),
+        Ok(stdout) => Ok((stdout, false)),
         Err(first) => {
             warn!(
                 error = %first,
@@ -158,10 +173,13 @@ async fn run_with_fallback(args: Vec<String>) -> Result<Vec<u8>, YtdlpError> {
                 .collect::<Vec<_>>();
             retry.extend(args);
 
-            run(&retry).await.map_err(|second| YtdlpError::Fallback {
-                first: Box::new(first),
-                second: Box::new(second),
-            })
+            run(&retry)
+                .await
+                .map(|stdout| (stdout, true))
+                .map_err(|second| YtdlpError::Fallback {
+                    first: Box::new(first),
+                    second: Box::new(second),
+                })
         }
     }
 }

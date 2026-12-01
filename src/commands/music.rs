@@ -262,11 +262,12 @@ pub async fn playlist(
     );
 
     let name = listing.title.unwrap_or_else(|| "Playlist".to_string());
+    let skipped_unavailable = listing.skipped;
     let total_read = listing.entries.len();
     let known_total = listing
         .reported_total
-        .unwrap_or(total_read as u64)
-        .max(total_read as u64);
+        .unwrap_or((total_read + skipped_unavailable) as u64)
+        .max((total_read + skipped_unavailable) as u64);
 
     let mut requested_entries = listing
         .entries
@@ -274,7 +275,14 @@ pub async fn playlist(
         .take(requested)
         .collect::<Vec<_>>();
     if requested_entries.is_empty() {
-        ctx.say("The playlist is empty.").await?;
+        let msg = if skipped_unavailable > 0 {
+            format!(
+                "The playlist is empty after skipping {skipped_unavailable} unavailable/private video(s)."
+            )
+        } else {
+            "The playlist is empty.".to_string()
+        };
+        ctx.say(msg).await?;
         return Ok(());
     }
 
@@ -338,10 +346,13 @@ pub async fn playlist(
     if queued > 0 {
         details.push(format!("{queued} queued"));
     }
+    if skipped_unavailable > 0 {
+        details.push(format!("{skipped_unavailable} unavailable omitted"));
+    }
     if dropped > 0 {
         details.push(format!("{dropped} skipped (queue full)"));
     }
-    if known_total > requested as u64 {
+    if known_total > (requested + skipped_unavailable) as u64 {
         details.push(format!("first {requested} of {known_total}"));
     }
     if !details.is_empty() {
@@ -745,16 +756,29 @@ impl PrefetchTask {
             Err(_) if self.state.generation() != generation => {}
             Err(error) => {
                 warn!(error = %error, url = %item.url, "playlist track failed");
-                let failures = self.state.record_failure();
-                if failures >= playlist::MAX_CONSECUTIVE_FAILURES {
-                    self.state.clear();
+                let unavailable = error.is_unavailable();
+                if unavailable {
+                    // Unavailable/private/deleted videos are not transient;
+                    // drop them from the queue without counting toward the
+                    // consecutive-failure stop threshold.
+                    self.state.reset_failures();
                     self.notify(format!(
-                        "⚠️ Playlist stopped after {failures} consecutive failures. Last error: {error}"
+                        "⚠️ Skipped unavailable track **{}**: {error}",
+                        item.title
                     ))
                     .await;
                 } else {
-                    self.notify(format!("⚠️ Skipped **{}**: {error}", item.title))
+                    let failures = self.state.record_failure();
+                    if failures >= playlist::MAX_CONSECUTIVE_FAILURES {
+                        self.state.clear();
+                        self.notify(format!(
+                            "⚠️ Playlist stopped after {failures} consecutive failures. Last error: {error}"
+                        ))
                         .await;
+                    } else {
+                        self.notify(format!("⚠️ Skipped **{}**: {error}", item.title))
+                            .await;
+                    }
                 }
             }
         }

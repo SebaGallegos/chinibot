@@ -34,6 +34,8 @@ pub struct FlatPlaylist {
     pub title: Option<String>,
     pub entries: Vec<PlaylistItem>,
     pub reported_total: Option<u64>,
+    /// Raw entries dropped because they are unavailable, live or incomplete.
+    pub skipped: usize,
 }
 
 #[derive(Debug)]
@@ -76,6 +78,32 @@ impl fmt::Display for YtdlpError {
 }
 
 impl std::error::Error for YtdlpError {}
+
+/// Error fragments that mean the video itself cannot be played without
+/// credentials or another region, so it should be dropped from the queue
+/// instead of counted as a transient failure.
+const UNAVAILABLE_MESSAGES: [&str; 11] = [
+    "private video",
+    "video unavailable",
+    "this video is unavailable",
+    "this video has been removed",
+    "has been removed by the uploader",
+    "no longer available",
+    "video is not available",
+    "video doesn't exist",
+    "members-only",
+    "music premium",
+    "not made this video available in your country",
+];
+
+impl YtdlpError {
+    pub fn is_unavailable(&self) -> bool {
+        let message = self.to_string().to_lowercase();
+        UNAVAILABLE_MESSAGES
+            .iter()
+            .any(|marker| message.contains(marker))
+    }
+}
 
 impl From<serde_json::Error> for YtdlpError {
     fn from(err: serde_json::Error) -> Self {
@@ -216,10 +244,15 @@ fn parse_flat_playlist(stdout: &[u8]) -> Result<FlatPlaylist, YtdlpError> {
         .and_then(Value::as_u64)
         .or_else(|| root.get("n_entries").and_then(Value::as_u64));
 
-    let entries: Vec<PlaylistItem> = match root.get("entries").and_then(Value::as_array) {
-        Some(entries) => entries.iter().filter_map(entry_from_value).collect(),
-        None => entry_from_value(&root).into_iter().collect(),
+    let raw_entries: Vec<&Value> = match root.get("entries").and_then(Value::as_array) {
+        Some(entries) => entries.iter().collect(),
+        None => vec![&root],
     };
+    let entries: Vec<PlaylistItem> = raw_entries
+        .iter()
+        .filter_map(|entry| entry_from_value(entry))
+        .collect();
+    let skipped = raw_entries.len() - entries.len();
 
     if entries.is_empty() {
         return Err(YtdlpError::EmptyPlaylist);
@@ -229,19 +262,32 @@ fn parse_flat_playlist(stdout: &[u8]) -> Result<FlatPlaylist, YtdlpError> {
         title,
         entries,
         reported_total,
+        skipped,
     })
 }
+
+/// Availability values that mean the video cannot be played with this bot.
+const UNAVAILABLE_AVAILABILITY: [&str; 4] =
+    ["private", "premium_only", "subscriber_only", "needs_auth"];
+
+/// Placeholder titles YouTube uses when it cannot recover the real metadata.
+const UNAVAILABLE_TITLE_MARKERS: [&str; 10] = [
+    "[private video]",
+    "[deleted video]",
+    "[unavailable video]",
+    "[video unavailable]",
+    "[video privado]",
+    "[vídeo privado]",
+    "[video eliminado]",
+    "[vídeo eliminado]",
+    "[video no disponible]",
+    "[vídeo no disponible]",
+];
 
 fn entry_from_value(value: &Value) -> Option<PlaylistItem> {
     let object = value.as_object()?;
 
-    // Live and upcoming streams break the prefetch timing model.
-    let is_live = object.get("is_live").and_then(Value::as_bool) == Some(true)
-        || matches!(
-            object.get("live_status").and_then(Value::as_str),
-            Some("is_live" | "is_upcoming")
-        );
-    if is_live {
+    if is_unavailable(object) {
         return None;
     }
 
@@ -263,11 +309,14 @@ fn entry_from_value(value: &Value) -> Option<PlaylistItem> {
                 .map(|id| format!("https://www.youtube.com/watch?v={id}"))
         })?;
 
+    // Playable playlist entries always carry a title. YouTube leaves it null
+    // for private/deleted videos, which only expose an id and a thumbnail.
     let title = object
         .get("title")
         .and_then(Value::as_str)
-        .unwrap_or("Unknown title")
-        .to_string();
+        .map(str::trim)
+        .filter(|title| !title.is_empty())?;
+
     let duration = object
         .get("duration")
         .and_then(Value::as_f64)
@@ -275,10 +324,41 @@ fn entry_from_value(value: &Value) -> Option<PlaylistItem> {
         .unwrap_or_default();
 
     Some(PlaylistItem {
-        title,
+        title: title.to_string(),
         duration,
         url,
     })
+}
+
+fn is_unavailable(object: &serde_json::Map<String, Value>) -> bool {
+    if object
+        .get("availability")
+        .and_then(Value::as_str)
+        .is_some_and(|state| UNAVAILABLE_AVAILABILITY.contains(&state))
+    {
+        return true;
+    }
+
+    // Live and upcoming streams break the prefetch timing model.
+    if object.get("is_live").and_then(Value::as_bool) == Some(true)
+        || matches!(
+            object.get("live_status").and_then(Value::as_str),
+            Some("is_live" | "is_upcoming")
+        )
+    {
+        return true;
+    }
+
+    object
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|title| {
+            let title = title.trim().to_lowercase();
+            UNAVAILABLE_TITLE_MARKERS
+                .iter()
+                .any(|marker| title.starts_with(marker))
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -305,6 +385,7 @@ mod tests {
         assert_eq!(list.entries[1].url, "https://youtu.be/b");
         assert_eq!(list.entries[0].duration, Duration::from_secs_f64(210.5));
         assert_eq!(list.reported_total, Some(3));
+        assert_eq!(list.skipped, 1);
     }
 
     #[test]
@@ -324,6 +405,42 @@ mod tests {
         let list = parse_flat_playlist(json).expect("playlist should parse");
         assert_eq!(list.entries.len(), 1);
         assert_eq!(list.entries[0].title, "O");
+        assert_eq!(list.skipped, 2);
+    }
+
+    #[test]
+    fn skips_unavailable_private_and_deleted_entries() {
+        let json = br#"{"_type": "playlist", "entries": [
+            {"id": "priv", "title": null, "url": "https://www.youtube.com/watch?v=priv"},
+            {"id": "del", "title": "[Deleted video]", "url": "https://www.youtube.com/watch?v=del"},
+            {"id": "pvt", "title": "[Private video]", "url": "https://www.youtube.com/watch?v=pvt"},
+            {"id": "auth", "title": "Members", "availability": "subscriber_only", "url": "https://www.youtube.com/watch?v=auth"},
+            {"id": "ok", "title": "Playable", "url": "https://www.youtube.com/watch?v=ok"}
+        ]}"#;
+        let list = parse_flat_playlist(json).expect("playlist should parse");
+        assert_eq!(list.entries.len(), 1);
+        assert_eq!(list.entries[0].title, "Playable");
+        assert_eq!(list.skipped, 4);
+    }
+
+    #[test]
+    fn detects_unavailable_errors() {
+        let err = YtdlpError::Status {
+            stderr: "ERROR: [youtube] abc: Video unavailable. This video is no longer available"
+                .to_string(),
+        };
+        assert!(err.is_unavailable());
+
+        let err = YtdlpError::Status {
+            stderr: "ERROR: [youtube] abc: Private video. Sign in if you've been granted access"
+                .to_string(),
+        };
+        assert!(err.is_unavailable());
+
+        let err = YtdlpError::Status {
+            stderr: "ERROR: [youtube] abc: Unable to extract uploader id".to_string(),
+        };
+        assert!(!err.is_unavailable());
     }
 
     #[test]

@@ -5,14 +5,18 @@ use poise::serenity_prelude as serenity;
 use serenity::async_trait;
 use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
 use songbird::input::metadata::YoutubeDlOutput;
-use songbird::input::{AuxMetadata, HlsRequest, HttpRequest, Input, YoutubeDl};
-use songbird::tracks::PlayMode;
+use songbird::input::{HlsRequest, HttpRequest, Input};
+use songbird::tracks::{PlayMode, Track};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+use crate::playlist::{self, GuildPlaylist, HARD_MAX_TRACKS};
+use crate::ytdlp::{self, PlaylistItem};
 use crate::{Context, Error};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+const TICK_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_QUEUE_PREVIEW: usize = 10;
 
 fn http_client(ctx: &Context<'_>) -> reqwest::Client {
     ctx.data().http_client.clone()
@@ -24,12 +28,12 @@ struct TrackMeta {
     duration: Duration,
 }
 
-fn ytdlp_source(client: reqwest::Client, query: &str, is_link: bool) -> YoutubeDl<'static> {
-    if is_link {
-        YoutubeDl::new(client, query.to_string())
-    } else {
-        YoutubeDl::new_search(client, query.to_string())
-    }
+/// A resolved track ready to be handed to Songbird.
+struct BuiltTrack {
+    track: Track,
+    title: String,
+    duration: Duration,
+    url: String,
 }
 
 fn build_stream_input(client: reqwest::Client, result: &YoutubeDlOutput) -> Input {
@@ -55,12 +59,44 @@ fn build_stream_input(client: reqwest::Client, result: &YoutubeDlOutput) -> Inpu
     request.into()
 }
 
-#[poise::command(slash_command, guild_only)]
-/// Play a song from a YouTube URL or search query
-pub async fn play(
-    ctx: Context<'_>,
-    #[description = "YouTube URL or search query"] query: String,
-) -> Result<(), Error> {
+fn build_track(
+    client: reqwest::Client,
+    result: &YoutubeDlOutput,
+    fallback: Option<&PlaylistItem>,
+) -> BuiltTrack {
+    let aux = result.as_aux_metadata();
+    let title = aux
+        .title
+        .clone()
+        .or(aux.track.clone())
+        .or_else(|| fallback.map(|item| item.title.clone()))
+        .unwrap_or_else(|| "Unknown title".to_string());
+    let duration = aux
+        .duration
+        .or_else(|| fallback.map(|item| item.duration))
+        .unwrap_or_default();
+    let url = aux
+        .source_url
+        .clone()
+        .or_else(|| fallback.map(|item| item.url.clone()))
+        .unwrap_or_default();
+
+    let input = build_stream_input(client, result);
+    let meta = TrackMeta {
+        title: title.clone(),
+        duration,
+    };
+    let track = Track::new_with_data(input, Arc::new(meta));
+
+    BuiltTrack {
+        track,
+        title,
+        duration,
+        url,
+    }
+}
+
+async fn ensure_joined(ctx: &Context<'_>) -> Result<Arc<Mutex<songbird::Call>>, Error> {
     let guild_id = ctx
         .guild_id()
         .ok_or("This command can only be used in a server")?;
@@ -71,110 +107,246 @@ pub async fn play(
             .get(&ctx.author().id)
             .and_then(|vs| vs.channel_id)
     }
-    .ok_or("You must be in a voice channel to use /play")?;
-
-    ctx.defer().await?;
+    .ok_or("You must be in a voice channel to use this command")?;
 
     let manager = songbird::get(ctx.serenity_context())
         .await
         .ok_or("Songbird voice client was not initialized")?
         .clone();
 
-    let handler_lock = match manager.join(guild_id, channel_id).await {
-        Ok(handler) => handler,
-        Err(e) => {
-            tracing::error!("Failed to join voice channel: {e:?}");
-            ctx.say(format!("Failed to join voice channel: {e}. Details: {e:?}"))
-                .await?;
-            return Ok(());
-        }
-    };
+    let handler_lock = manager
+        .join(guild_id, channel_id)
+        .await
+        .map_err(|e| format!("Failed to join voice channel: {e}"))?;
+
+    let data = ctx.data();
+    let state = data.playlist_state(guild_id).await;
+    state.set_notify_channel(ctx.channel_id());
 
     {
         let mut handler = handler_lock.lock().await;
         handler.remove_all_global_events();
         handler.add_global_event(Event::Track(TrackEvent::End), TrackEndNotifier { guild_id });
         handler.add_global_event(
-            Event::Periodic(Duration::from_secs(30), None),
-            IdleChecker {
+            Event::Periodic(TICK_INTERVAL, None),
+            GuildTicker {
                 manager: manager.clone(),
                 guild_id,
                 handler_lock: handler_lock.clone(),
+                playlists: data.playlists.clone(),
+                state,
+                http: ctx.serenity_context().http.clone(),
+                http_client: data.http_client.clone(),
                 idle_since: Arc::new(Mutex::new(None)),
             },
         );
     }
 
-    let is_link = is_url(&query);
-    let mut source = ytdlp_source(http_client(&ctx), &query, is_link);
+    Ok(handler_lock)
+}
 
-    let query_started = std::time::Instant::now();
-    let mut results = match source.query(1).await {
-        Ok(results) => results,
-        Err(err) => {
-            warn!(
-                error = ?err,
-                elapsed_ms = query_started.elapsed().as_millis() as u64,
-                "yt-dlp extraction failed with configured clients; retrying with default clients"
-            );
-            let retry_started = std::time::Instant::now();
-            let mut retry = ytdlp_source(http_client(&ctx), &query, is_link).user_args(vec![
-                "--extractor-args".to_string(),
-                "youtube:player_client=default,-visionos".to_string(),
-            ]);
-            let results = retry.query(1).await?;
-            info!(
-                elapsed_ms = retry_started.elapsed().as_millis() as u64,
-                "yt-dlp metadata resolved with fallback clients"
-            );
-            results
+#[poise::command(slash_command, guild_only)]
+/// Play a song from a YouTube URL or search query
+pub async fn play(
+    ctx: Context<'_>,
+    #[description = "YouTube URL or search query"] query: String,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+
+    // A video URL that also carries `list=` still plays as a single video;
+    // only URLs without a video id are treated as playlists.
+    if is_playlist_only_url(&query) {
+        ctx.say(
+            "That URL points to a playlist without a single video. Use `/playlist` to queue the whole list.",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let handler_lock = match ensure_joined(&ctx).await {
+        Ok(handler) => handler,
+        Err(error) => {
+            ctx.say(error.to_string()).await?;
+            return Ok(());
+        }
+    };
+
+    let target = if is_url(&query) {
+        query.clone()
+    } else {
+        format!("ytsearch1:{query}")
+    };
+
+    let started = std::time::Instant::now();
+    let result = match ytdlp::resolve(&target).await {
+        Ok(result) => result,
+        Err(error) => {
+            warn!(error = %error, "yt-dlp extraction failed");
+            ctx.say(format!("Couldn't resolve that query: {error}"))
+                .await?;
+            return Ok(());
         }
     };
     info!(
-        elapsed_ms = query_started.elapsed().as_millis() as u64,
+        elapsed_ms = started.elapsed().as_millis() as u64,
         "yt-dlp metadata resolved"
     );
-    let result = results
-        .pop()
-        .ok_or("No results found for the provided query")?;
-    let aux: AuxMetadata = result.as_aux_metadata();
 
-    let title = aux
-        .title
-        .clone()
-        .or(aux.track.clone())
-        .unwrap_or_else(|| "Unknown title".to_string());
-    let url = aux.source_url.clone().unwrap_or(query.clone());
-    let duration = aux.duration.unwrap_or_default();
+    let built = build_track(http_client(&ctx), &result, None);
+    let duration_str = format_duration_or_unknown(built.duration);
 
-    let meta = TrackMeta {
-        title: title.clone(),
-        duration,
+    let position = {
+        let mut handler = handler_lock.lock().await;
+        handler.enqueue(built.track).await;
+        handler.queue().len()
     };
 
-    let input = build_stream_input(http_client(&ctx), &result);
-
-    let mut handler = handler_lock.lock().await;
-    let track = songbird::tracks::Track::new_with_data(input, Arc::new(meta));
-    handler.enqueue(track).await;
-
-    let position = handler.queue().len();
-    let duration_str = if duration.is_zero() {
-        "unknown".to_string()
-    } else {
-        format_duration(duration)
-    };
     let reply = if position <= 1 {
         format!(
-            "▶️ Now playing: **{title}** ({duration_str})
-{url}"
+            "▶️ Now playing: **{}** ({duration_str})\n{}",
+            built.title, built.url
         )
     } else {
         format!(
-            "➕ Queued (#{position}): **{title}** ({duration_str})
-{url}"
+            "➕ Queued (#{position}): **{}** ({duration_str})\n{}",
+            built.title, built.url
         )
     };
+
+    ctx.say(reply).await?;
+    Ok(())
+}
+
+#[poise::command(slash_command, guild_only)]
+/// Queue every track from a YouTube playlist
+pub async fn playlist(
+    ctx: Context<'_>,
+    #[description = "YouTube playlist URL (must contain list=)"] url: String,
+    #[description = "Maximum tracks to queue (1-100)"] limit: Option<i64>,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+
+    if !is_playlist_url(&url) {
+        ctx.say("That doesn't look like a playlist URL (missing `list=`).")
+            .await?;
+        return Ok(());
+    }
+
+    let handler_lock = match ensure_joined(&ctx).await {
+        Ok(handler) => handler,
+        Err(error) => {
+            ctx.say(error.to_string()).await?;
+            return Ok(());
+        }
+    };
+
+    let max_tracks = playlist::max_tracks();
+    let requested = limit
+        .unwrap_or(max_tracks as i64)
+        .clamp(1, max_tracks as i64) as usize;
+
+    let started = std::time::Instant::now();
+    let listing = match ytdlp::flat_playlist(&url, HARD_MAX_TRACKS).await {
+        Ok(listing) => listing,
+        Err(error) => {
+            warn!(error = %error, "playlist listing failed");
+            ctx.say(format!("Couldn't read that playlist: {error}"))
+                .await?;
+            return Ok(());
+        }
+    };
+    info!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        entries = listing.entries.len(),
+        "playlist listing resolved"
+    );
+
+    let name = listing.title.unwrap_or_else(|| "Playlist".to_string());
+    let total_read = listing.entries.len();
+    let known_total = listing
+        .reported_total
+        .unwrap_or(total_read as u64)
+        .max(total_read as u64);
+
+    let mut requested_entries = listing
+        .entries
+        .into_iter()
+        .take(requested)
+        .collect::<Vec<_>>();
+    if requested_entries.is_empty() {
+        ctx.say("The playlist is empty.").await?;
+        return Ok(());
+    }
+
+    let guild_id = ctx.guild_id().ok_or("Guild only")?;
+    let state = ctx.data().playlist_state(guild_id).await;
+
+    // Only start immediately when the guild queue is truly empty; otherwise the
+    // new playlist is appended so pending tracks keep their order.
+    let can_start_now = !state.is_prefetching() && state.is_empty() && {
+        let handler = handler_lock.lock().await;
+        handler.queue().is_empty()
+    };
+
+    let (started, offered, accepted) = if can_start_now {
+        let first = requested_entries.remove(0);
+        let first_result = match ytdlp::resolve(&first.url).await {
+            Ok(result) => result,
+            Err(error) => {
+                warn!(error = %error, url = %first.url, "playlist first track failed");
+                ctx.say(format!("Couldn't start the playlist: {error}"))
+                    .await?;
+                return Ok(());
+            }
+        };
+        let BuiltTrack {
+            track,
+            title,
+            duration,
+            url,
+        } = build_track(http_client(&ctx), &first_result, Some(&first));
+
+        {
+            let mut handler = handler_lock.lock().await;
+            handler.enqueue(track).await;
+        }
+
+        let offered = requested_entries.len();
+        let accepted = state.push_all(requested_entries, max_tracks);
+        (Some((title, duration, url)), offered, accepted)
+    } else {
+        let offered = requested_entries.len();
+        let accepted = state.push_all(requested_entries, max_tracks);
+        (None, offered, accepted)
+    };
+
+    let queued = accepted + usize::from(started.is_some());
+    let dropped = offered - accepted;
+
+    let mut reply = match &started {
+        Some((title, duration, url)) => format!(
+            "▶️ Playlist **{name}**: **{title}** ({})\n{url}",
+            format_duration_or_unknown(*duration)
+        ),
+        None if queued == 0 => {
+            format!("⚠️ Playlist **{name}** wasn't queued: the queue is full.")
+        }
+        None => format!("➕ Playlist **{name}** queued."),
+    };
+
+    let mut details = Vec::new();
+    if queued > 0 {
+        details.push(format!("{queued} queued"));
+    }
+    if dropped > 0 {
+        details.push(format!("{dropped} skipped (queue full)"));
+    }
+    if known_total > requested as u64 {
+        details.push(format!("first {requested} of {known_total}"));
+    }
+    if !details.is_empty() {
+        reply.push_str(&format!("\n➕ {}", details.join(" · ")));
+    }
 
     ctx.say(reply).await?;
     Ok(())
@@ -214,7 +386,7 @@ pub async fn stop(ctx: Context<'_>) -> Result<(), Error> {
         .ok_or("Songbird not initialized")?;
 
     if manager.get(guild_id).is_some() {
-        cleanup_and_leave(&manager, guild_id).await?;
+        cleanup_and_leave(&manager, guild_id, &ctx.data().playlists).await?;
         ctx.say("⏹️ Stopped and disconnected.").await?;
     } else {
         ctx.say("I'm not in a voice channel.").await?;
@@ -279,24 +451,27 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
         ctx.say("I'm not in a voice channel.").await?;
         return Ok(());
     };
-    let handler = handler_lock.lock().await;
-    let current_queue = handler.queue().current_queue();
-    if current_queue.is_empty() {
+
+    let current_queue = {
+        let handler = handler_lock.lock().await;
+        handler.queue().current_queue()
+    };
+    let state = ctx.data().playlist_state(guild_id).await;
+
+    if current_queue.is_empty() && state.is_empty() {
         ctx.say("The queue is empty.").await?;
         return Ok(());
     }
 
     let mut lines = Vec::new();
-    for (idx, track) in current_queue.iter().take(10).enumerate() {
+    let mut shown = 0;
+    for (idx, track) in current_queue.iter().enumerate() {
+        if shown >= MAX_QUEUE_PREVIEW {
+            break;
+        }
         let info = track.get_info().await.ok();
         let meta = track.data::<TrackMeta>();
-        let title = &meta.title;
-        let duration = if meta.duration.is_zero() {
-            "?".to_string()
-        } else {
-            format_duration(meta.duration)
-        };
-
+        let duration = format_duration_or_unknown(meta.duration);
         let prefix = match (idx, info.as_ref().map(|i| i.playing.clone())) {
             (0, Some(PlayMode::Play)) => "▶️",
             (0, Some(PlayMode::Pause)) => "⏸️",
@@ -304,26 +479,37 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
             _ => "•",
         };
         if idx == 0 {
-            lines.push(format!("{prefix} **{title}** ({duration})"));
+            lines.push(format!("{prefix} **{}** ({duration})", meta.title));
         } else {
-            lines.push(format!("{idx}. **{title}** ({duration})"));
+            lines.push(format!("{}. **{}** ({duration})", idx + 1, meta.title));
         }
-    }
-    if current_queue.len() > 10 {
-        lines.push(format!("...and {} more", current_queue.len() - 10));
+        shown += 1;
     }
 
-    ctx.say(lines.join(
-        "
-",
-    ))
-    .await?;
+    let pending = state.snapshot(MAX_QUEUE_PREVIEW.saturating_sub(shown));
+    for (offset, item) in pending.iter().enumerate() {
+        lines.push(format!(
+            "{}. **{}** ({})",
+            current_queue.len() + offset + 1,
+            item.title,
+            format_duration_or_unknown(item.duration)
+        ));
+    }
+
+    let total = current_queue.len() + state.len();
+    let listed = shown + pending.len();
+    if total > listed {
+        lines.push(format!("...and {} more", total - listed));
+    }
+
+    ctx.say(lines.join("\n")).await?;
     Ok(())
 }
 
 pub async fn cleanup_and_leave(
     manager: &Arc<songbird::Songbird>,
     guild_id: serenity::GuildId,
+    playlists: &crate::Playlists,
 ) -> Result<(), Error> {
     if let Some(handler_lock) = manager.get(guild_id) {
         let mut handler = handler_lock.lock().await;
@@ -332,6 +518,11 @@ pub async fn cleanup_and_leave(
         handler.remove_all_global_events();
     }
     manager.remove(guild_id).await?;
+
+    let state = playlists.lock().await.remove(&guild_id);
+    if let Some(state) = state {
+        state.clear();
+    }
     Ok(())
 }
 
@@ -339,8 +530,32 @@ fn is_url(query: &str) -> bool {
     query.starts_with("http://") || query.starts_with("https://")
 }
 
-fn format_duration(d: Duration) -> String {
-    let secs = d.as_secs();
+fn is_playlist_url(query: &str) -> bool {
+    is_url(query) && query.contains("list=")
+}
+
+fn has_video_id(query: &str) -> bool {
+    let known_path = ["youtu.be/", "/shorts/"].iter().any(|prefix| {
+        query.split(prefix).nth(1).is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.starts_with('?')
+                && !rest.starts_with('&')
+                && !rest.starts_with('/')
+        })
+    });
+
+    known_path
+        || query
+            .split(['?', '&'])
+            .any(|part| part.strip_prefix("v=").is_some_and(|id| !id.is_empty()))
+}
+
+fn is_playlist_only_url(query: &str) -> bool {
+    is_playlist_url(query) && !has_video_id(query)
+}
+
+fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
     let s = secs % 60;
@@ -348,6 +563,14 @@ fn format_duration(d: Duration) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
+    }
+}
+
+fn format_duration_or_unknown(duration: Duration) -> String {
+    if duration.is_zero() {
+        "unknown".to_string()
+    } else {
+        format_duration(duration)
     }
 }
 
@@ -363,52 +586,231 @@ impl VoiceEventHandler for TrackEndNotifier {
     }
 }
 
-struct IdleChecker {
+struct GuildTicker {
     manager: Arc<songbird::Songbird>,
     guild_id: serenity::GuildId,
     handler_lock: Arc<Mutex<songbird::Call>>,
+    playlists: crate::Playlists,
+    state: Arc<GuildPlaylist>,
+    http: Arc<serenity::Http>,
+    http_client: reqwest::Client,
     idle_since: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 #[async_trait]
-impl VoiceEventHandler for IdleChecker {
+impl VoiceEventHandler for GuildTicker {
     async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
-        let is_idle = {
+        if self.check_idle().await {
+            return None;
+        }
+        self.maybe_prefetch().await;
+        None
+    }
+}
+
+impl GuildTicker {
+    /// Returns `true` when the bot left the channel due to inactivity.
+    async fn check_idle(&self) -> bool {
+        let current = {
             let handler = self.handler_lock.lock().await;
-            let queue = handler.queue().current_queue();
-            if queue.is_empty() {
-                true
-            } else if let Some(track) = queue.first() {
-                !matches!(
-                    track.get_info().await.ok().map(|i| i.playing),
-                    Some(PlayMode::Play)
-                )
-            } else {
-                true
-            }
+            handler.queue().current()
         };
 
-        if is_idle {
-            let mut idle_since = self.idle_since.lock().await;
-            let now = std::time::Instant::now();
-            match *idle_since {
-                Some(since) if now.duration_since(since) >= IDLE_TIMEOUT => {
-                    drop(idle_since);
-                    info!(guild = %self.guild_id, "Leaving due to inactivity");
-                    if let Err(e) = cleanup_and_leave(&self.manager, self.guild_id).await {
-                        warn!(guild = %self.guild_id, "Failed to leave on idle: {e}");
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    *idle_since = Some(now);
-                }
-            }
+        let playing = match &current {
+            // If the state cannot be read, assume the track is still active so
+            // a transient error never triggers an early disconnect.
+            Some(track) => match track.get_info().await {
+                Ok(info) => matches!(info.playing, PlayMode::Play),
+                Err(_) => true,
+            },
+            None => false,
+        };
+
+        // With no current track, a non-empty pending queue means a prefetch or
+        // the next enqueue is imminent; do not start the idle countdown.
+        let active = if current.is_some() {
+            playing
         } else {
-            let mut idle_since = self.idle_since.lock().await;
-            *idle_since = None;
+            !self.state.is_empty() || self.state.is_prefetching()
+        };
+
+        if active {
+            *self.idle_since.lock().await = None;
+            return false;
         }
 
-        None
+        let mut idle_since = self.idle_since.lock().await;
+        let now = std::time::Instant::now();
+        match *idle_since {
+            Some(since) if now.duration_since(since) >= IDLE_TIMEOUT => {
+                drop(idle_since);
+                info!(guild = %self.guild_id, "Leaving due to inactivity");
+                if let Err(e) =
+                    cleanup_and_leave(&self.manager, self.guild_id, &self.playlists).await
+                {
+                    warn!(guild = %self.guild_id, "Failed to leave on idle: {e}");
+                }
+                true
+            }
+            Some(_) => false,
+            None => {
+                *idle_since = Some(now);
+                false
+            }
+        }
+    }
+
+    async fn maybe_prefetch(&self) {
+        if self.state.is_empty() || self.state.is_prefetching() {
+            return;
+        }
+
+        let (queued, current) = {
+            let handler = self.handler_lock.lock().await;
+            let queue = handler.queue();
+            (queue.len(), queue.current())
+        };
+
+        let remaining = match current {
+            Some(track) => {
+                let meta = track.data::<TrackMeta>();
+                let position = track
+                    .get_info()
+                    .await
+                    .ok()
+                    .map(|info| info.position)
+                    .unwrap_or_default();
+                Some(meta.duration.saturating_sub(position))
+            }
+            None => None,
+        };
+
+        if !playlist::should_prefetch(queued, remaining, true, playlist::prefetch_lead()) {
+            return;
+        }
+        if !self.state.try_begin_prefetch() {
+            return;
+        }
+
+        let task = PrefetchTask {
+            state: self.state.clone(),
+            handler_lock: self.handler_lock.clone(),
+            http_client: self.http_client.clone(),
+            http: self.http.clone(),
+        };
+        tokio::spawn(async move {
+            task.run().await;
+        });
+    }
+}
+
+struct PrefetchTask {
+    state: Arc<GuildPlaylist>,
+    handler_lock: Arc<Mutex<songbird::Call>>,
+    http_client: reqwest::Client,
+    http: Arc<serenity::Http>,
+}
+
+struct PrefetchGuard(Arc<GuildPlaylist>);
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        self.0.finish_prefetch();
+    }
+}
+
+impl PrefetchTask {
+    async fn run(self) {
+        // Released on drop, even if the task panics, so a stuck flag can never
+        // disable prefetching or idle detection for the guild.
+        let _guard = PrefetchGuard(self.state.clone());
+
+        let generation = self.state.generation();
+        let Some(item) = self.state.pop_front() else {
+            return;
+        };
+
+        match ytdlp::resolve(&item.url).await {
+            Ok(result) if self.state.generation() == generation => {
+                let built = build_track(self.http_client.clone(), &result, Some(&item));
+                self.state.reset_failures();
+                let mut handler = self.handler_lock.lock().await;
+                if self.state.generation() == generation {
+                    handler.enqueue(built.track).await;
+                }
+            }
+            Ok(_) => {}
+            // A stale prefetch must not report on (or count failures for) a
+            // playlist that was already stopped or replaced.
+            Err(_) if self.state.generation() != generation => {}
+            Err(error) => {
+                warn!(error = %error, url = %item.url, "playlist track failed");
+                let failures = self.state.record_failure();
+                if failures >= playlist::MAX_CONSECUTIVE_FAILURES {
+                    self.state.clear();
+                    self.notify(format!(
+                        "⚠️ Playlist stopped after {failures} consecutive failures. Last error: {error}"
+                    ))
+                    .await;
+                } else {
+                    self.notify(format!("⚠️ Skipped **{}**: {error}", item.title))
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn notify(&self, message: String) {
+        if let Some(channel_id) = self.state.notify_channel() {
+            if let Err(error) = channel_id.say(self.http.clone(), message).await {
+                warn!(error = %error, "failed to send playlist notification");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_playlist_urls() {
+        assert!(is_playlist_url(
+            "https://www.youtube.com/playlist?list=PL123"
+        ));
+        assert!(!is_playlist_url("https://www.youtube.com/watch?v=abc"));
+        assert!(!is_playlist_url("ytsearch1:lofi"));
+    }
+
+    #[test]
+    fn keeps_video_urls_that_carry_a_list() {
+        assert!(!is_playlist_only_url(
+            "https://www.youtube.com/watch?v=abc&list=PL123"
+        ));
+        assert!(!is_playlist_only_url("https://youtu.be/abc?list=PL123"));
+        assert!(!is_playlist_only_url(
+            "https://www.youtube.com/shorts/abc?list=PL123"
+        ));
+    }
+
+    #[test]
+    fn detects_playlists_without_a_video() {
+        assert!(is_playlist_only_url(
+            "https://www.youtube.com/playlist?list=PL123"
+        ));
+        assert!(is_playlist_only_url(
+            "https://www.youtube.com/playlist?list=PL123&si=abc"
+        ));
+        assert!(is_playlist_only_url(
+            "https://www.youtube.com/watch?list=PL123"
+        ));
+        assert!(!is_playlist_only_url("https://youtu.be/abc"));
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(Duration::from_secs(59)), "0:59");
+        assert_eq!(format_duration(Duration::from_secs(3600)), "1:00:00");
+        assert_eq!(format_duration_or_unknown(Duration::ZERO), "unknown");
     }
 }

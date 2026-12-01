@@ -17,6 +17,7 @@ use crate::{Context, Error};
 const IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const TICK_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_QUEUE_PREVIEW: usize = 10;
+const VOICE_STATUS_MAX_CHARS: usize = 500;
 
 fn http_client(ctx: &Context<'_>) -> reqwest::Client {
     ctx.data().http_client.clone()
@@ -96,6 +97,36 @@ fn build_track(
     }
 }
 
+fn voice_status_text(title: &str, paused: bool) -> String {
+    let prefix = if paused { "⏸️ " } else { "🎵 " };
+    let mut text = format!("{prefix}{title}");
+    if text.chars().count() > VOICE_STATUS_MAX_CHARS {
+        text = text.chars().take(VOICE_STATUS_MAX_CHARS).collect();
+    }
+    text
+}
+
+async fn set_voice_channel_status(
+    http: &serenity::Http,
+    channel_id: serenity::ChannelId,
+    status: impl Into<String>,
+) {
+    let mut status = status.into();
+    if status.chars().count() > VOICE_STATUS_MAX_CHARS {
+        status = status.chars().take(VOICE_STATUS_MAX_CHARS).collect();
+    }
+    let builder = serenity::EditChannel::new().status(status);
+    if let Err(error) = channel_id.edit(http, builder).await {
+        warn!(channel = %channel_id, error = %error, "failed to update voice channel status");
+    }
+}
+
+async fn clear_voice_channel_status(http: &serenity::Http, state: &GuildPlaylist) {
+    if let Some(channel_id) = state.voice_channel() {
+        set_voice_channel_status(http, channel_id, "").await;
+    }
+}
+
 async fn ensure_joined(ctx: &Context<'_>) -> Result<Arc<Mutex<songbird::Call>>, Error> {
     let guild_id = ctx
         .guild_id()
@@ -122,10 +153,18 @@ async fn ensure_joined(ctx: &Context<'_>) -> Result<Arc<Mutex<songbird::Call>>, 
     let data = ctx.data();
     let state = data.playlist_state(guild_id).await;
     state.set_notify_channel(ctx.channel_id());
+    state.set_voice_channel(channel_id);
 
     {
         let mut handler = handler_lock.lock().await;
         handler.remove_all_global_events();
+        handler.add_global_event(
+            Event::Track(TrackEvent::Play),
+            VoiceStatusUpdater {
+                state: state.clone(),
+                http: ctx.serenity_context().http.clone(),
+            },
+        );
         handler.add_global_event(Event::Track(TrackEvent::End), TrackEndNotifier { guild_id });
         handler.add_global_event(
             Event::Periodic(TICK_INTERVAL, None),
@@ -178,21 +217,24 @@ pub async fn play(
     };
 
     let started = std::time::Instant::now();
-    let result = match ytdlp::resolve(&target).await {
+    let extraction = match ytdlp::resolve(&target).await {
         Ok(result) => result,
         Err(error) => {
+            ctx.data().stats.record_error(error.to_string()).await;
             warn!(error = %error, "yt-dlp extraction failed");
             ctx.say(format!("Couldn't resolve that query: {error}"))
                 .await?;
             return Ok(());
         }
     };
-    info!(
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "yt-dlp metadata resolved"
-    );
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    info!(elapsed_ms, "yt-dlp metadata resolved");
+    ctx.data()
+        .stats
+        .record_extract(elapsed_ms, extraction.used_fallback)
+        .await;
 
-    let built = build_track(http_client(&ctx), &result, None);
+    let built = build_track(http_client(&ctx), &extraction.output, None);
     let duration_str = format_duration_or_unknown(built.duration);
 
     let position = {
@@ -249,18 +291,25 @@ pub async fn playlist(
     let listing = match ytdlp::flat_playlist(&url, HARD_MAX_TRACKS).await {
         Ok(listing) => listing,
         Err(error) => {
+            ctx.data().stats.record_error(error.to_string()).await;
             warn!(error = %error, "playlist listing failed");
             ctx.say(format!("Couldn't read that playlist: {error}"))
                 .await?;
             return Ok(());
         }
     };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     info!(
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        entries = listing.entries.len(),
+        elapsed_ms,
+        entries = listing.output.entries.len(),
         "playlist listing resolved"
     );
+    ctx.data()
+        .stats
+        .record_extract(elapsed_ms, listing.used_fallback)
+        .await;
 
+    let listing = listing.output;
     let name = listing.title.unwrap_or_else(|| "Playlist".to_string());
     let skipped_unavailable = listing.skipped;
     let total_read = listing.entries.len();
@@ -298,21 +347,30 @@ pub async fn playlist(
 
     let (started, offered, accepted) = if can_start_now {
         let first = requested_entries.remove(0);
+        let started_at = std::time::Instant::now();
         let first_result = match ytdlp::resolve(&first.url).await {
             Ok(result) => result,
             Err(error) => {
+                ctx.data().stats.record_error(error.to_string()).await;
                 warn!(error = %error, url = %first.url, "playlist first track failed");
                 ctx.say(format!("Couldn't start the playlist: {error}"))
                     .await?;
                 return Ok(());
             }
         };
+        ctx.data()
+            .stats
+            .record_extract(
+                started_at.elapsed().as_millis() as u64,
+                first_result.used_fallback,
+            )
+            .await;
         let BuiltTrack {
             track,
             title,
             duration,
             url,
-        } = build_track(http_client(&ctx), &first_result, Some(&first));
+        } = build_track(http_client(&ctx), &first_result.output, Some(&first));
 
         {
             let mut handler = handler_lock.lock().await;
@@ -397,7 +455,13 @@ pub async fn stop(ctx: Context<'_>) -> Result<(), Error> {
         .ok_or("Songbird not initialized")?;
 
     if manager.get(guild_id).is_some() {
-        cleanup_and_leave(&manager, guild_id, &ctx.data().playlists).await?;
+        cleanup_and_leave(
+            &manager,
+            guild_id,
+            &ctx.data().playlists,
+            Some(ctx.serenity_context().http.as_ref()),
+        )
+        .await?;
         ctx.say("⏹️ Stopped and disconnected.").await?;
     } else {
         ctx.say("I'm not in a voice channel.").await?;
@@ -449,6 +513,180 @@ pub async fn resume(ctx: Context<'_>) -> Result<(), Error> {
         .map_err(|e| format!("Failed to resume: {e}"))?;
     ctx.say("▶️ Resumed.").await?;
     Ok(())
+}
+
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_permissions = "ADMINISTRATOR",
+    default_member_permissions = "ADMINISTRATOR"
+)]
+/// Show bot runtime and queue status (admin only)
+pub async fn status(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+
+    let guild_id = ctx.guild_id().ok_or("Guild only")?;
+    let data = ctx.data();
+    let snapshot = data.stats.snapshot();
+    let last_error = data.stats.last_error().await;
+    let manager = songbird::get(ctx.serenity_context()).await;
+    let state = data.playlist_state(guild_id).await;
+
+    let mut lines = Vec::new();
+    lines.push("🤖 **chinibot status**".to_string());
+    lines.push(format!(
+        "Build: `{}`",
+        option_env!("GITHUB_SHA").unwrap_or(env!("CARGO_PKG_VERSION"))
+    ));
+    lines.push(format!("Uptime: {}", format_uptime(snapshot.uptime)));
+    lines.push(format!("RAM: {}", format_memory_usage()));
+    lines.push(format!(
+        "Last yt-dlp extract: {} ms · fallback: {}",
+        snapshot.last_extract_ms,
+        if snapshot.last_extract_used_fallback {
+            "yes"
+        } else {
+            "no"
+        }
+    ));
+    lines.push(format!(
+        "YTDLP_PROXY: {}",
+        if std::env::var("YTDLP_PROXY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            "configured"
+        } else {
+            "not configured"
+        }
+    ));
+    if let Some(err) = last_error {
+        lines.push(format!("Last error: `{}`", truncate_for_status(&err, 180)));
+    }
+
+    let mut active_guilds = 0usize;
+    if let Some(manager) = &manager {
+        let playlists = data.playlists.lock().await;
+        for (gid, st) in playlists.iter() {
+            if manager.get(*gid).is_some() || !st.is_empty() || st.is_prefetching() {
+                active_guilds += 1;
+            }
+        }
+    }
+    lines.push(format!("Active guild states: {active_guilds}"));
+
+    lines.push(String::new());
+    lines.push("**This server**".to_string());
+    let mut voice_connected = false;
+    let mut current_line = "Not connected to voice.".to_string();
+    let mut queue_len = 0usize;
+    if let Some(manager) = manager {
+        if let Some(handler_lock) = manager.get(guild_id) {
+            voice_connected = true;
+            let current_queue = {
+                let handler = handler_lock.lock().await;
+                handler.queue().current_queue()
+            };
+            queue_len = current_queue.len();
+            if let Some(current) = current_queue.first() {
+                let meta = current.data::<TrackMeta>();
+                let info = current.get_info().await.ok();
+                let pos = info.as_ref().map(|i| i.position).unwrap_or_default();
+                let paused = info
+                    .as_ref()
+                    .is_some_and(|i| matches!(i.playing, PlayMode::Pause));
+                let icon = if paused { "⏸️" } else { "▶️" };
+                current_line = format!(
+                    "{icon} **{}** ({}/{})",
+                    truncate_for_status(&meta.title, 80),
+                    format_duration_or_unknown(pos),
+                    format_duration_or_unknown(meta.duration)
+                );
+            } else {
+                current_line = "Connected, nothing playing.".to_string();
+            }
+        }
+    }
+
+    if voice_connected {
+        if let Some(ch) = state.voice_channel() {
+            lines.push(format!("Voice: connected (<#{ch}>)"));
+        } else {
+            lines.push("Voice: connected".to_string());
+        }
+    } else {
+        lines.push("Voice: not connected".to_string());
+    }
+    lines.push(format!("Now: {current_line}"));
+    lines.push(format!(
+        "Songbird queue: {queue_len} · pending playlist: {} · prefetching: {} · failures: {}",
+        state.len(),
+        if state.is_prefetching() { "yes" } else { "no" },
+        state.failures()
+    ));
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(lines.join(
+                "
+",
+            ))
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+fn format_uptime(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    let d = secs / 86_400;
+    let h = (secs % 86_400) / 3_600;
+    let m = (secs % 3_600) / 60;
+    let s = secs % 60;
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m {s}s")
+    } else {
+        format!("{m}m {s}s")
+    }
+}
+
+fn format_memory_usage() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    let kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    return format!("{} MB", kb / 1024);
+                }
+            }
+        }
+        "n/a".to_string()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "n/a".to_string()
+    }
+}
+
+fn truncate_for_status(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_string()
+    } else {
+        let mut out = text
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect::<String>();
+        out.push('…');
+        out
+    }
 }
 
 #[poise::command(slash_command, guild_only)]
@@ -521,7 +759,20 @@ pub async fn cleanup_and_leave(
     manager: &Arc<songbird::Songbird>,
     guild_id: serenity::GuildId,
     playlists: &crate::Playlists,
+    http: Option<&serenity::Http>,
 ) -> Result<(), Error> {
+    let state = {
+        let mut playlists = playlists.lock().await;
+        playlists.remove(&guild_id)
+    };
+
+    if let (Some(http), Some(state)) = (http, state.as_ref()) {
+        clear_voice_channel_status(http, state).await;
+    }
+    if let Some(state) = &state {
+        state.clear();
+    }
+
     if let Some(handler_lock) = manager.get(guild_id) {
         let mut handler = handler_lock.lock().await;
         handler.queue().stop();
@@ -529,11 +780,6 @@ pub async fn cleanup_and_leave(
         handler.remove_all_global_events();
     }
     manager.remove(guild_id).await?;
-
-    let state = playlists.lock().await.remove(&guild_id);
-    if let Some(state) = state {
-        state.clear();
-    }
     Ok(())
 }
 
@@ -597,6 +843,30 @@ impl VoiceEventHandler for TrackEndNotifier {
     }
 }
 
+struct VoiceStatusUpdater {
+    state: Arc<GuildPlaylist>,
+    http: Arc<serenity::Http>,
+}
+
+#[async_trait]
+impl VoiceEventHandler for VoiceStatusUpdater {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        let EventContext::Track(track_list) = ctx else {
+            return None;
+        };
+        let (state, handle) = track_list.first()?;
+        if !matches!(state.playing, PlayMode::Play | PlayMode::Pause) {
+            return None;
+        }
+
+        let channel_id = self.state.voice_channel()?;
+        let meta = handle.data::<TrackMeta>();
+        let status = voice_status_text(&meta.title, matches!(state.playing, PlayMode::Pause));
+        set_voice_channel_status(&self.http, channel_id, status).await;
+        None
+    }
+}
+
 struct GuildTicker {
     manager: Arc<songbird::Songbird>,
     guild_id: serenity::GuildId,
@@ -656,8 +926,13 @@ impl GuildTicker {
             Some(since) if now.duration_since(since) >= IDLE_TIMEOUT => {
                 drop(idle_since);
                 info!(guild = %self.guild_id, "Leaving due to inactivity");
-                if let Err(e) =
-                    cleanup_and_leave(&self.manager, self.guild_id, &self.playlists).await
+                if let Err(e) = cleanup_and_leave(
+                    &self.manager,
+                    self.guild_id,
+                    &self.playlists,
+                    Some(self.http.as_ref()),
+                )
+                .await
                 {
                     warn!(guild = %self.guild_id, "Failed to leave on idle: {e}");
                 }
@@ -743,7 +1018,7 @@ impl PrefetchTask {
 
         match ytdlp::resolve(&item.url).await {
             Ok(result) if self.state.generation() == generation => {
-                let built = build_track(self.http_client.clone(), &result, Some(&item));
+                let built = build_track(self.http_client.clone(), &result.output, Some(&item));
                 self.state.reset_failures();
                 let mut handler = self.handler_lock.lock().await;
                 if self.state.generation() == generation {

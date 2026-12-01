@@ -3,7 +3,9 @@ mod playlist;
 mod ytdlp;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use poise::serenity_prelude as serenity;
 use songbird::SerenityInit;
@@ -16,10 +18,65 @@ type Context<'a> = poise::Context<'a, Data, Error>;
 
 pub type Playlists = Arc<Mutex<HashMap<serenity::GuildId, Arc<playlist::GuildPlaylist>>>>;
 
+pub struct RuntimeStats {
+    pub started_at: Instant,
+    pub last_extract_ms: AtomicU64,
+    pub last_extract_used_fallback: AtomicBool,
+    pub last_error: Mutex<Option<String>>,
+}
+
+impl Default for RuntimeStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RuntimeStats {
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            last_extract_ms: AtomicU64::new(0),
+            last_extract_used_fallback: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    pub async fn record_extract(&self, elapsed_ms: u64, used_fallback: bool) {
+        self.last_extract_ms.store(elapsed_ms, Ordering::Relaxed);
+        self.last_extract_used_fallback
+            .store(used_fallback, Ordering::Relaxed);
+        *self.last_error.lock().await = None;
+    }
+
+    pub async fn record_error(&self, message: String) {
+        *self.last_error.lock().await = Some(message);
+    }
+
+    pub fn snapshot(&self) -> RuntimeSnapshot {
+        RuntimeSnapshot {
+            uptime: self.started_at.elapsed(),
+            last_extract_ms: self.last_extract_ms.load(Ordering::Relaxed),
+            last_extract_used_fallback: self.last_extract_used_fallback.load(Ordering::Relaxed),
+        }
+    }
+
+    pub async fn last_error(&self) -> Option<String> {
+        self.last_error.lock().await.clone()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeSnapshot {
+    pub uptime: std::time::Duration,
+    pub last_extract_ms: u64,
+    pub last_extract_used_fallback: bool,
+}
+
 #[derive(Clone)]
 pub struct Data {
     pub http_client: reqwest::Client,
     pub playlists: Playlists,
+    pub stats: Arc<RuntimeStats>,
 }
 
 impl Data {
@@ -81,6 +138,7 @@ async fn main() {
                 Ok(Data {
                     http_client: build_http_client()?,
                     playlists: Arc::new(Mutex::new(HashMap::new())),
+                    stats: Arc::new(RuntimeStats::new()),
                 })
             })
         })

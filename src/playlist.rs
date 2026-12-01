@@ -65,6 +65,7 @@ pub struct GuildPlaylist {
     generation: AtomicU64,
     failures: AtomicU32,
     notify_channel: Mutex<Option<serenity::ChannelId>>,
+    voice_channel: Mutex<Option<serenity::ChannelId>>,
 }
 
 impl GuildPlaylist {
@@ -75,6 +76,7 @@ impl GuildPlaylist {
             generation: AtomicU64::new(0),
             failures: AtomicU32::new(0),
             notify_channel: Mutex::new(None),
+            voice_channel: Mutex::new(None),
         }
     }
 
@@ -88,6 +90,20 @@ impl GuildPlaylist {
     pub fn notify_channel(&self) -> Option<serenity::ChannelId> {
         *self
             .notify_channel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_voice_channel(&self, channel_id: serenity::ChannelId) {
+        *self
+            .voice_channel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(channel_id);
+    }
+
+    pub fn voice_channel(&self) -> Option<serenity::ChannelId> {
+        *self
+            .voice_channel
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -166,6 +182,10 @@ impl GuildPlaylist {
 
     pub fn reset_failures(&self) {
         self.failures.store(0, Ordering::SeqCst);
+    }
+
+    pub fn failures(&self) -> u32 {
+        self.failures.load(Ordering::SeqCst)
     }
 }
 

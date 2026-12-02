@@ -788,7 +788,10 @@ fn is_url(query: &str) -> bool {
 }
 
 fn is_playlist_url(query: &str) -> bool {
-    is_url(query) && query.contains("list=")
+    is_url(query)
+        && query
+            .split(['?', '&'])
+            .any(|part| part.strip_prefix("list=").is_some_and(|id| !id.is_empty()))
 }
 
 fn has_video_id(query: &str) -> bool {
@@ -1107,9 +1110,135 @@ mod tests {
     }
 
     #[test]
+    fn detects_only_http_urls() {
+        assert!(is_url("https://www.youtube.com/watch?v=abc"));
+        assert!(is_url("http://example.com"));
+        assert!(!is_url(""));
+        assert!(!is_url("ftp://example.com"));
+        assert!(!is_url("youtube.com/watch?v=abc"));
+        assert!(!is_url("HTTP://EXAMPLE.COM"));
+        assert!(!is_url(" https://example.com"));
+    }
+
+    #[test]
+    fn playlist_detection_requires_a_list_parameter() {
+        assert!(is_playlist_url("https://example.com/?list=PL1"));
+        assert!(is_playlist_url("https://example.com/?si=abc&list=PL1"));
+        assert!(!is_playlist_url("https://example.com/?playlist=PL1"));
+        assert!(!is_playlist_url("https://example.com/?mylist=PL1"));
+        assert!(!is_playlist_url("https://example.com/?list="));
+        assert!(!is_playlist_url("https://example.com/?LIST=PL1"));
+        assert!(!is_playlist_url("list=PL1"));
+        assert!(!is_playlist_url("https://example.com/list=PL1"));
+    }
+
+    #[test]
+    fn detects_video_ids_in_supported_url_shapes() {
+        assert!(has_video_id("https://youtu.be/abc"));
+        assert!(has_video_id("https://youtu.be/abc?t=10"));
+        assert!(has_video_id("https://www.youtube.com/shorts/abc"));
+        assert!(has_video_id("https://www.youtube.com/watch?v=abc"));
+        assert!(has_video_id("https://www.youtube.com/watch?v=abc&list=PL1"));
+        assert!(has_video_id("https://www.youtube.com/watch?list=PL1&v=abc"));
+
+        assert!(!has_video_id("https://youtu.be/"));
+        assert!(!has_video_id("https://youtu.be/?t=10"));
+        assert!(!has_video_id("https://www.youtube.com/shorts/"));
+        assert!(!has_video_id("https://www.youtube.com/watch?v="));
+        assert!(!has_video_id("https://www.youtube.com/watch?xv=abc"));
+        assert!(!has_video_id("https://www.youtube.com/playlist?list=PL1"));
+        assert!(!has_video_id("ytsearch1:lofi"));
+    }
+
+    #[test]
+    fn playlist_only_urls_reject_every_video_shape() {
+        assert!(is_playlist_only_url(
+            "https://www.youtube.com/watch?list=PL1"
+        ));
+        assert!(is_playlist_only_url(
+            "https://www.youtube.com/watch?v=&list=PL1"
+        ));
+        assert!(!is_playlist_only_url(
+            "https://www.youtube.com/watch?v=abc&list=PL1"
+        ));
+        assert!(!is_playlist_only_url("https://youtu.be/abc?list=PL1"));
+        assert!(!is_playlist_only_url(
+            "https://www.youtube.com/shorts/abc?list=PL1"
+        ));
+        assert!(!is_playlist_only_url("list=PL1"));
+    }
+
+    #[test]
     fn formats_durations() {
         assert_eq!(format_duration(Duration::from_secs(59)), "0:59");
         assert_eq!(format_duration(Duration::from_secs(3600)), "1:00:00");
         assert_eq!(format_duration_or_unknown(Duration::ZERO), "unknown");
+    }
+
+    #[test]
+    fn formats_duration_boundaries() {
+        assert_eq!(format_duration(Duration::ZERO), "0:00");
+        assert_eq!(format_duration(Duration::from_secs(60)), "1:00");
+        assert_eq!(format_duration(Duration::from_secs(61)), "1:01");
+        assert_eq!(format_duration(Duration::from_secs(3599)), "59:59");
+        assert_eq!(format_duration(Duration::from_secs(3661)), "1:01:01");
+        assert_eq!(format_duration(Duration::from_secs(86399)), "23:59:59");
+        assert_eq!(format_duration(Duration::from_secs(360_000)), "100:00:00");
+        assert_eq!(
+            format_duration(Duration::from_millis(59_900)),
+            "0:59",
+            "sub-second precision is truncated"
+        );
+    }
+
+    #[test]
+    fn unknown_duration_is_only_the_exact_zero() {
+        assert_eq!(format_duration_or_unknown(Duration::ZERO), "unknown");
+        assert_eq!(format_duration_or_unknown(Duration::from_secs(1)), "0:01");
+        assert_eq!(
+            format_duration_or_unknown(Duration::from_millis(500)),
+            "0:00"
+        );
+    }
+
+    #[test]
+    fn formats_uptime_at_every_boundary() {
+        assert_eq!(format_uptime(Duration::ZERO), "0m 0s");
+        assert_eq!(format_uptime(Duration::from_secs(59)), "0m 59s");
+        assert_eq!(format_uptime(Duration::from_secs(60)), "1m 0s");
+        assert_eq!(format_uptime(Duration::from_secs(3599)), "59m 59s");
+        assert_eq!(format_uptime(Duration::from_secs(3600)), "1h 0m 0s");
+        assert_eq!(format_uptime(Duration::from_secs(3661)), "1h 1m 1s");
+        assert_eq!(format_uptime(Duration::from_secs(86399)), "23h 59m 59s");
+        assert_eq!(format_uptime(Duration::from_secs(86400)), "1d 0h 0m");
+        assert_eq!(format_uptime(Duration::from_secs(90061)), "1d 1h 1m");
+    }
+
+    #[test]
+    fn truncates_status_text_by_characters() {
+        assert_eq!(truncate_for_status("", 5), "");
+        assert_eq!(truncate_for_status("hola", 4), "hola");
+        assert_eq!(truncate_for_status("hola mundo", 4), "hol…");
+        assert_eq!(truncate_for_status("abc", 1), "…");
+        assert_eq!(truncate_for_status("🎵🎵🎵", 2), "🎵…");
+        assert_eq!(
+            truncate_for_status("canción", 4),
+            "can…",
+            "multi-byte chars must not be split"
+        );
+    }
+
+    #[test]
+    fn voice_status_prefixes_and_caps_the_text() {
+        assert_eq!(voice_status_text("Song", false), "🎵 Song");
+        assert_eq!(voice_status_text("Song", true), "⏸️ Song");
+
+        let playing = voice_status_text(&"x".repeat(600), false);
+        assert_eq!(playing.chars().count(), VOICE_STATUS_MAX_CHARS);
+        assert!(playing.starts_with("🎵 "));
+
+        let paused = voice_status_text(&"x".repeat(600), true);
+        assert_eq!(paused.chars().count(), VOICE_STATUS_MAX_CHARS);
+        assert!(paused.starts_with("⏸️ "));
     }
 }

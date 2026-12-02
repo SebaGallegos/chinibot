@@ -18,21 +18,26 @@ const MAX_PREFETCH_LEAD_SECS: u64 = 120;
 
 /// Maximum number of tracks queued per playlist, clamped to the hard cap.
 pub fn max_tracks() -> usize {
-    std::env::var("PLAYLIST_MAX_TRACKS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
+    parse_max_tracks(std::env::var("PLAYLIST_MAX_TRACKS").ok().as_deref())
+}
+
+fn parse_max_tracks(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
         .map(|tracks| tracks.clamp(1, HARD_MAX_TRACKS))
         .unwrap_or(DEFAULT_MAX_TRACKS)
 }
 
 /// How long before the current track ends the next one is resolved.
 pub fn prefetch_lead() -> Duration {
-    let secs = std::env::var("PREFETCH_LEAD_SECS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
+    Duration::from_secs(parse_prefetch_lead_secs(
+        std::env::var("PREFETCH_LEAD_SECS").ok().as_deref(),
+    ))
+}
+
+fn parse_prefetch_lead_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
         .map(|secs| secs.clamp(MIN_PREFETCH_LEAD_SECS, MAX_PREFETCH_LEAD_SECS))
-        .unwrap_or(DEFAULT_PREFETCH_LEAD_SECS);
-    Duration::from_secs(secs)
+        .unwrap_or(DEFAULT_PREFETCH_LEAD_SECS)
 }
 
 /// Decides whether the next pending track should be resolved and enqueued.
@@ -197,6 +202,8 @@ impl Default for GuildPlaylist {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Barrier};
+
     use super::*;
 
     fn item(title: &str) -> PlaylistItem {
@@ -207,9 +214,78 @@ mod tests {
         }
     }
 
+    fn snapshot_titles(state: &GuildPlaylist) -> Vec<String> {
+        state
+            .snapshot(usize::MAX)
+            .into_iter()
+            .map(|item| item.title)
+            .collect()
+    }
+
+    #[test]
+    fn max_tracks_falls_back_to_the_default() {
+        assert_eq!(parse_max_tracks(None), DEFAULT_MAX_TRACKS);
+        assert_eq!(parse_max_tracks(Some("")), DEFAULT_MAX_TRACKS);
+        assert_eq!(parse_max_tracks(Some("  ")), DEFAULT_MAX_TRACKS);
+        assert_eq!(parse_max_tracks(Some("abc")), DEFAULT_MAX_TRACKS);
+        assert_eq!(parse_max_tracks(Some("-5")), DEFAULT_MAX_TRACKS);
+        assert_eq!(parse_max_tracks(Some("25.0")), DEFAULT_MAX_TRACKS);
+    }
+
+    #[test]
+    fn max_tracks_clamps_to_the_supported_range() {
+        assert_eq!(parse_max_tracks(Some("0")), 1);
+        assert_eq!(parse_max_tracks(Some("1")), 1);
+        assert_eq!(parse_max_tracks(Some(" 25 ")), 25);
+        assert_eq!(parse_max_tracks(Some("100")), HARD_MAX_TRACKS);
+        assert_eq!(parse_max_tracks(Some("101")), HARD_MAX_TRACKS);
+        assert_eq!(parse_max_tracks(Some("999999")), HARD_MAX_TRACKS);
+    }
+
+    #[test]
+    fn prefetch_lead_falls_back_to_the_default() {
+        let default = Duration::from_secs(DEFAULT_PREFETCH_LEAD_SECS);
+        assert_eq!(parse_prefetch_lead_secs(None), default.as_secs());
+        assert_eq!(parse_prefetch_lead_secs(Some("")), default.as_secs());
+        assert_eq!(parse_prefetch_lead_secs(Some("abc")), default.as_secs());
+        assert_eq!(parse_prefetch_lead_secs(Some("-1")), default.as_secs());
+        assert_eq!(parse_prefetch_lead_secs(Some("1.5")), default.as_secs());
+    }
+
+    #[test]
+    fn prefetch_lead_clamps_to_the_supported_range() {
+        assert_eq!(parse_prefetch_lead_secs(Some("0")), MIN_PREFETCH_LEAD_SECS);
+        assert_eq!(parse_prefetch_lead_secs(Some("5")), MIN_PREFETCH_LEAD_SECS);
+        assert_eq!(parse_prefetch_lead_secs(Some(" 45 ")), 45);
+        assert_eq!(
+            parse_prefetch_lead_secs(Some("120")),
+            MAX_PREFETCH_LEAD_SECS
+        );
+        assert_eq!(
+            parse_prefetch_lead_secs(Some("121")),
+            MAX_PREFETCH_LEAD_SECS
+        );
+        assert_eq!(
+            parse_prefetch_lead_secs(Some("3600")),
+            MAX_PREFETCH_LEAD_SECS
+        );
+    }
+
     #[test]
     fn prefetches_when_nothing_plays() {
         assert!(should_prefetch(0, None, true, Duration::from_secs(30)));
+        assert!(should_prefetch(
+            0,
+            Some(Duration::ZERO),
+            true,
+            Duration::from_secs(30)
+        ));
+        assert!(should_prefetch(
+            0,
+            Some(Duration::from_secs(600)),
+            true,
+            Duration::from_secs(30)
+        ));
     }
 
     #[test]
@@ -226,6 +302,23 @@ mod tests {
     }
 
     #[test]
+    fn does_not_prefetch_one_nanosecond_before_the_lead_window() {
+        let lead = Duration::from_secs(30);
+        assert!(!should_prefetch(
+            1,
+            Some(lead + Duration::from_nanos(1)),
+            true,
+            lead
+        ));
+        assert!(should_prefetch(
+            1,
+            Some(lead - Duration::from_nanos(1)),
+            true,
+            lead
+        ));
+    }
+
+    #[test]
     fn does_not_look_past_one_queued_track() {
         assert!(!should_prefetch(
             2,
@@ -233,16 +326,38 @@ mod tests {
             true,
             Duration::from_secs(30)
         ));
+        assert!(!should_prefetch(2, None, true, Duration::from_secs(30)));
+        assert!(!should_prefetch(3, None, true, Duration::from_secs(30)));
     }
 
     #[test]
     fn nothing_to_do_without_pending() {
-        assert!(!should_prefetch(0, None, false, Duration::from_secs(30)));
+        let lead = Duration::from_secs(30);
+        assert!(!should_prefetch(0, None, false, lead));
+        assert!(!should_prefetch(0, Some(Duration::ZERO), false, lead));
+        assert!(!should_prefetch(1, Some(Duration::ZERO), false, lead));
+        assert!(!should_prefetch(2, None, false, lead));
     }
 
     #[test]
     fn unknown_duration_prefetches() {
         assert!(should_prefetch(1, None, true, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn zero_lead_still_waits_for_the_track_to_end() {
+        assert!(should_prefetch(
+            1,
+            Some(Duration::ZERO),
+            true,
+            Duration::ZERO
+        ));
+        assert!(!should_prefetch(
+            1,
+            Some(Duration::from_nanos(1)),
+            true,
+            Duration::ZERO
+        ));
     }
 
     #[test]
@@ -255,16 +370,198 @@ mod tests {
     }
 
     #[test]
+    fn push_accepts_nothing_when_full_or_the_cap_is_zero() {
+        let state = GuildPlaylist::new();
+        assert_eq!(state.push_all(vec![item("a")], 0), 0);
+        assert_eq!(state.len(), 0);
+
+        assert_eq!(state.push_all(vec![item("a")], 1), 1);
+        assert_eq!(state.push_all(vec![item("b"), item("c")], 1), 0);
+        assert_eq!(snapshot_titles(&state), vec!["a"]);
+    }
+
+    #[test]
+    fn push_with_empty_input_is_a_noop() {
+        let state = GuildPlaylist::new();
+        assert_eq!(state.push_all(Vec::new(), 5), 0);
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn pop_front_returns_tracks_in_order() {
+        let state = GuildPlaylist::new();
+        state.push_all(vec![item("a"), item("b"), item("c")], 10);
+
+        assert_eq!(
+            state.pop_front().map(|item| item.title),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            state.pop_front().map(|item| item.title),
+            Some("b".to_string())
+        );
+        assert_eq!(state.len(), 1);
+        assert_eq!(
+            state.pop_front().map(|item| item.title),
+            Some("c".to_string())
+        );
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn pop_front_on_empty_queue_is_none() {
+        assert!(GuildPlaylist::new().pop_front().is_none());
+    }
+
+    #[test]
+    fn snapshot_does_not_drain_and_honors_the_limit() {
+        let state = GuildPlaylist::new();
+        state.push_all(vec![item("a"), item("b"), item("c")], 10);
+
+        assert_eq!(state.snapshot(2).len(), 2);
+        assert_eq!(state.snapshot(usize::MAX).len(), 3);
+        assert_eq!(state.len(), 3);
+    }
+
+    #[test]
+    fn snapshot_limit_zero_is_empty() {
+        let state = GuildPlaylist::new();
+        state.push_all(vec![item("a")], 10);
+        assert!(state.snapshot(0).is_empty());
+        assert_eq!(state.len(), 1);
+    }
+
+    #[test]
     fn clear_resets_state() {
         let state = GuildPlaylist::new();
         state.push_all(vec![item("a")], 5);
         assert!(state.try_begin_prefetch());
+        state.record_failure();
         let generation = state.generation();
 
         state.clear();
 
         assert!(state.is_empty());
         assert!(!state.is_prefetching());
+        assert_eq!(state.failures(), 0);
         assert_eq!(state.generation(), generation + 1);
+    }
+
+    #[test]
+    fn generation_advances_on_every_clear() {
+        let state = GuildPlaylist::new();
+        let initial = state.generation();
+        state.clear();
+        state.clear();
+        assert_eq!(state.generation(), initial + 2);
+    }
+
+    #[test]
+    fn prefetch_slot_is_exclusive_and_reusable() {
+        let state = GuildPlaylist::new();
+        assert!(!state.is_prefetching());
+
+        assert!(state.try_begin_prefetch());
+        assert!(state.is_prefetching());
+        assert!(!state.try_begin_prefetch());
+
+        state.finish_prefetch();
+        assert!(!state.is_prefetching());
+        assert!(state.try_begin_prefetch());
+    }
+
+    #[test]
+    fn clear_releases_a_stuck_prefetch_slot() {
+        let state = GuildPlaylist::new();
+        assert!(state.try_begin_prefetch());
+        state.clear();
+        assert!(!state.is_prefetching());
+        assert!(state.try_begin_prefetch());
+    }
+
+    #[test]
+    fn failure_counter_accumulates_and_resets() {
+        let state = GuildPlaylist::new();
+        assert_eq!(state.failures(), 0);
+        assert_eq!(state.record_failure(), 1);
+        assert_eq!(state.record_failure(), 2);
+        assert_eq!(state.record_failure(), MAX_CONSECUTIVE_FAILURES);
+        assert_eq!(state.failures(), MAX_CONSECUTIVE_FAILURES);
+
+        state.reset_failures();
+        assert_eq!(state.failures(), 0);
+        assert_eq!(state.record_failure(), 1);
+    }
+
+    #[test]
+    fn channels_start_empty_and_remember_the_last_value() {
+        let state = GuildPlaylist::new();
+        assert_eq!(state.notify_channel(), None);
+        assert_eq!(state.voice_channel(), None);
+
+        state.set_notify_channel(serenity::ChannelId::new(10));
+        state.set_voice_channel(serenity::ChannelId::new(20));
+        assert_eq!(state.notify_channel(), Some(serenity::ChannelId::new(10)));
+        assert_eq!(state.voice_channel(), Some(serenity::ChannelId::new(20)));
+
+        state.set_notify_channel(serenity::ChannelId::new(11));
+        assert_eq!(state.notify_channel(), Some(serenity::ChannelId::new(11)));
+        assert_eq!(state.voice_channel(), Some(serenity::ChannelId::new(20)));
+    }
+
+    #[test]
+    fn concurrent_push_never_exceeds_the_cap() {
+        let state = Arc::new(GuildPlaylist::new());
+        let cap = 20;
+        let workers = 8;
+        let per_worker = 10;
+
+        let handles = (0..workers)
+            .map(|worker| {
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    let items = (0..per_worker)
+                        .map(|index| item(&format!("{worker}-{index}")))
+                        .collect();
+                    state.push_all(items, cap)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let accepted = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker should not panic"))
+            .sum::<usize>();
+
+        assert_eq!(accepted, cap);
+        assert_eq!(state.len(), cap);
+    }
+
+    #[test]
+    fn only_one_thread_claims_the_prefetch_slot() {
+        let state = Arc::new(GuildPlaylist::new());
+        let barrier = Arc::new(Barrier::new(8));
+        let claimed = Arc::new(AtomicU32::new(0));
+
+        let handles = (0..8)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let barrier = Arc::clone(&barrier);
+                let claimed = Arc::clone(&claimed);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if state.try_begin_prefetch() {
+                        claimed.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().expect("worker should not panic");
+        }
+
+        assert_eq!(claimed.load(Ordering::SeqCst), 1);
+        assert!(state.is_prefetching());
     }
 }

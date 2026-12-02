@@ -209,3 +209,43 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn runtime_stats_start_empty() {
+        let stats = RuntimeStats::new();
+        let snapshot = stats.snapshot();
+
+        assert_eq!(snapshot.last_extract_ms, 0);
+        assert!(!snapshot.last_extract_used_fallback);
+        assert!(snapshot.uptime < Duration::from_secs(60));
+        assert!(stats.last_error().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn record_extract_updates_the_snapshot_and_clears_the_error() {
+        let stats = RuntimeStats::new();
+        stats.record_error("boom".to_string()).await;
+
+        stats.record_extract(1_234, true).await;
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.last_extract_ms, 1_234);
+        assert!(snapshot.last_extract_used_fallback);
+        assert!(stats.last_error().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn record_error_keeps_only_the_latest_message() {
+        let stats = RuntimeStats::new();
+        stats.record_error("first".to_string()).await;
+        stats.record_error("second".to_string()).await;
+
+        assert_eq!(stats.last_error().await.as_deref(), Some("second"));
+    }
+}

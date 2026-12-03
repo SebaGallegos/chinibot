@@ -1,5 +1,8 @@
 # AGENTS.md — Discord Music Bot
 
+## Primer paso
+- Antes de cualquier cambio, leer `README.md` y evaluar el impacto desde el punto de vista del usuario final (instalación, configuración, comandos y comportamiento visible). Actualizarlo si el cambio lo afecta.
+
 ## Stack
 Rust + poise/serenity/songbird/symphonia/tokio; audio en streaming (`yt-dlp` + `ffmpeg`), sin archivos temporales.
 Dev: Windows 11. Prod: OCI Ubuntu 22.04 `VM.Standard.E2.1.Micro` (1 GB + 2 GB swap); deploy solo en CI.

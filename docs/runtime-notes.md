@@ -24,6 +24,7 @@
 6. La demora restante venía del JS challenge con `deno` (9,7 s de 20 s) que dispara `tv_samsung`, el primer cliente del default set de `yt-dlp`. WARP y `bgutil-pot` no eran el cuello de botella (`warp=on`, 158-902 ms por request).
 7. `visionos` es un cliente JSLESS: no usa `deno` ni PO token y entrega audio opus (~135 kbps, formato 251, `https`). Con `player_client=visionos` la extracción bajó a ~6-7 s.
 8. Con `yt-dlp` 2026.11.23, `visionos` devuelve solo formatos m3u8 (formato 234) y el selector `ba[abr>0][vcodec=none]` de Songbird falla con `Requested format is not available`. El selector propio usa `ba[abr>0][vcodec=none]/ba/best` y cae a `ba` (m3u8 nativo, manejado por `HlsRequest`).
+9. Las IPs de salida de WARP pueden degradarse/bloquearse con el tiempo: se observó `LOGIN_REQUIRED` tanto con `visionos` como con fallback default. Tras reiniciar `warp-svc` + `warp-proxy`, WARP obtuvo otra salida (`warp=on`) y `visionos` volvió a extraer correctamente. La rotación de IP no está garantizada.
 
 ## Contras
 - WARP no es un proxy residencial: no permite elegir país, puede cambiar de IP y su uso masivo es sensible a ToS.
@@ -45,6 +46,7 @@
 - `player_client=visionos` en `/etc/yt-dlp.conf` para evitar el JS challenge de `tv_samsung`.
 - Fallback en `src/commands/music.rs`: si `visionos` falla, reintenta con `player_client=default,-visionos`.
 - Selector de audio con fallback a `ba` para aceptar los m3u8 de `visionos`; `build_stream_input` ya elige `HlsRequest` cuando `protocol == "m3u8_native"`.
+- Scripts operativos en repo: `scripts/oci-healthcheck.sh`, `scripts/oci-diagnostics.sh`, `scripts/oci-warp-remediate.sh` (ver `docs/oci-pending-plan.md`).
 
 ## Próximo
 - Probar `/playlist` en producción: hueco entre pistas, skip en el umbral, pausa >30 s y pista no disponible.
@@ -52,5 +54,7 @@
 - Validar en producción que la latencia de `/play` bajó con la extracción única.
 - Validar `visionos` con videos "made for kids" o con edad restringida (el fallback los cubre, pero es más lento).
 - Evaluar cachear la URL resuelta por video (~1 h) para repeticiones.
-- Añadir `warp-proxy.service` para reconectar WARP automáticamente tras reboot.
+- Endurecer/limpiar `warp-proxy.service` (drop-in/duplicados) y validar reconexión tras reboot.
+- Definir estrategia de remediación cuando WARP quede bloqueado por bot-check (restart best-effort + cooldown; IP nueva no garantizada).
+- Actualizar `bgutil-pot` (server + plugin compatibles, misma versión) y verificar detección.
 - Medir tiempo de extracción con `time sudo -u discordbot yt-dlp -j ...` antes y después de cada optimización.

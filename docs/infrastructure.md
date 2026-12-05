@@ -11,9 +11,9 @@ Estado actual de la infraestructura en producción. Procedimientos operativos: `
 
 ### Audio y anti-bot
 - `ffmpeg` instalado vía `apt`.
-- `yt-dlp` standalone en `/usr/local/bin/yt-dlp` (evita Python 3.10); cron semanal `0 4 * * 1 /usr/local/bin/yt-dlp -U`.
+- `yt-dlp` standalone en `/usr/local/bin/yt-dlp` (evita Python 3.10; no actualizar con pip ni actualizar Python del sistema); cron semanal `0 4 * * 1 /usr/local/bin/yt-dlp -U`.
 - `deno` en `/usr/local/bin/deno` como JS runtime.
-- `bgutil-pot` v0.8.1: servicio `bgutil-pot` en `127.0.0.1:4416`; plugin en `/opt/discordbot/yt-dlp-plugins/`.
+- `bgutil-pot`: servicio `bgutil-pot` en `127.0.0.1:4416`; plugin en `/opt/discordbot/yt-dlp-plugins/`. Mantener server y plugin en la misma versión compatible.
 - Cloudflare WARP en modo proxy local, puerto `40000`, verificado con `warp=on`. Nunca en modo túnel global.
 - `/etc/yt-dlp.conf`:
 
@@ -30,6 +30,12 @@ Estado actual de la infraestructura en producción. Procedimientos operativos: `
 - Límites: `MemoryMax=450M`, `Restart=always`, `RestartSec=5`.
 - Override (`systemctl edit discord-bot`): `Environment=YTDLP_PROXY=socks5h://127.0.0.1:40000`.
 - `/etc/sudoers.d/discordbot`: permite a `ubuntu` ejecutar `sudo /usr/bin/systemctl restart discord-bot` sin contraseña.
+- WARP proxy: `warp-proxy.service` existe en OCI para mantener WARP en modo proxy local; pendiente endurecer/limpiar drop-in y validar tras reboot (ver `docs/oci-pending-plan.md`).
+
+### Scripts operativos (repo)
+- `scripts/oci-healthcheck.sh`: healthcheck read-only (servicios, `warp=on`, env/proxy). Destino sugerido en OCI: `/opt/discordbot/bin/oci-healthcheck.sh`.
+- `scripts/oci-diagnostics.sh`: diagnóstico completo (incluye pruebas de extracción yt-dlp visionos/default/config real). Útil en `/tmp` o en `/opt/discordbot/bin/`.
+- `scripts/oci-warp-remediate.sh`: remediación best-effort de WARP (reconecta/reinicia stack, cooldown/lock, opcional probe yt-dlp). No garantiza IP nueva.
 
 ## CI/CD (GitHub Actions)
 - Workflow real: `.github/workflows/deploy.yml`.

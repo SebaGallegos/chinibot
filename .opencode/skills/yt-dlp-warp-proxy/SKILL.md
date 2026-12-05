@@ -29,6 +29,7 @@ Debe devolver `warp=on`.
 --plugin-dirs /opt/discordbot/yt-dlp-plugins
 --js-runtimes deno:/usr/local/bin/deno
 --proxy socks5h://127.0.0.1:40000
+--extractor-args "youtube:player_client=visionos"
 ```
 
 ## 3. Bot: variable de entorno
@@ -56,6 +57,14 @@ Probar `/play`: no debe aparecer `403 Forbidden` ni `Errored(Create(Fail(...)))`
 ## 5. Troubleshooting
 - `warp=off`: repetir `connect` y revisar egress UDP 443 en OCI.
 - `403 Forbidden` en el stream: revisar `YTDLP_PROXY` en el proceso; el título saliendo bien no implica que el stream esté proxyado.
-- Mucha latencia: `/play` ejecuta `yt-dlp` dos veces; ver `docs/runtime-notes.md`.
+- `LOGIN_REQUIRED / Sign in to confirm you're not a bot`: revisar `warp=on`; si persiste, la IP de salida de WARP puede estar bloqueada. Reiniciar `warp-svc` y luego `warp-proxy` (no a la vez), verificar nueva IP con `cdn-cgi/trace`, y re-probar. La IP nueva no está garantizada.
+- Mucha latencia: medir con `time sudo -u discordbot yt-dlp -j ...`; ver `docs/runtime-notes.md`.
 - No definir `http_proxy`/`https_proxy` globales: se proxyaría también el gateway de Discord.
 - El proxy queda solo en `127.0.0.1`; no exponerlo públicamente.
+
+## 6. Scripts operativos (repo)
+- `scripts/oci-healthcheck.sh`: healthcheck read-only.
+- `scripts/oci-diagnostics.sh`: diagnóstico completo + pruebas yt-dlp.
+- `scripts/oci-warp-remediate.sh`: remediación best-effort (cooldown/lock, opcional `--probe-ytdlp`).
+
+Instalación sugerida en OCI: `/opt/discordbot/bin/`. No dejar scripts operativos en `/opt/discordbot/app/` (lo pisa el deploy).

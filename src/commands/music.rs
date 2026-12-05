@@ -27,6 +27,7 @@ fn http_client(ctx: &Context<'_>) -> reqwest::Client {
 struct TrackMeta {
     title: String,
     duration: Duration,
+    thumbnail: Option<String>,
 }
 
 /// A resolved track ready to be handed to Songbird.
@@ -35,6 +36,7 @@ struct BuiltTrack {
     title: String,
     duration: Duration,
     url: String,
+    thumbnail: Option<String>,
 }
 
 fn build_stream_input(client: reqwest::Client, result: &YoutubeDlOutput) -> Input {
@@ -81,11 +83,17 @@ fn build_track(
         .clone()
         .or_else(|| fallback.map(|item| item.url.clone()))
         .unwrap_or_default();
+    let thumbnail = aux
+        .thumbnail
+        .clone()
+        .or_else(|| result.thumbnail.clone())
+        .filter(|u| !u.trim().is_empty());
 
     let input = build_stream_input(client, result);
     let meta = TrackMeta {
         title: title.clone(),
         duration,
+        thumbnail: thumbnail.clone(),
     };
     let track = Track::new_with_data(input, Arc::new(meta));
 
@@ -94,6 +102,7 @@ fn build_track(
         title,
         duration,
         url,
+        thumbnail,
     }
 }
 
@@ -127,22 +136,31 @@ async fn clear_voice_channel_status(http: &serenity::Http, state: &GuildPlaylist
     }
 }
 
+const COLOR_OK: u32 = 0x57F287;
+const COLOR_INFO: u32 = 0x5865F2;
+const COLOR_WARN: u32 = 0xFEE75C;
+const COLOR_ERROR: u32 = 0xED4245;
+
 fn make_embed(title: impl Into<String>, description: impl Into<String>) -> serenity::CreateEmbed {
     serenity::CreateEmbed::new()
         .title(title)
         .description(description)
+        .colour(COLOR_INFO)
 }
 
-fn reply_embed(title: impl Into<String>, description: impl Into<String>) -> poise::CreateReply {
-    poise::CreateReply::default().embed(make_embed(title, description))
-}
-
-async fn say_embed(
-    ctx: Context<'_>,
+fn styled_embed(
     title: impl Into<String>,
     description: impl Into<String>,
-) -> Result<(), Error> {
-    ctx.send(reply_embed(title, description)).await?;
+    color: u32,
+) -> serenity::CreateEmbed {
+    serenity::CreateEmbed::new()
+        .title(title)
+        .description(description)
+        .colour(color)
+}
+
+async fn say_styled_embed(ctx: Context<'_>, embed: serenity::CreateEmbed) -> Result<(), Error> {
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
 }
 
@@ -216,10 +234,13 @@ pub async fn play(
     // A video URL that also carries `list=` still plays as a single video;
     // only URLs without a video id are treated as playlists.
     if is_playlist_only_url(&query) {
-        say_embed(
+        say_styled_embed(
             ctx,
-            "⚠️ Esa URL es una playlist",
-            "La URL apunta a una playlist sin un video individual. Usa `/playlist` para encolar la lista completa.",
+            styled_embed(
+                "⚠️ Esa URL es una playlist",
+                "La URL apunta a una playlist sin un video individual. Usa `/playlist` para encolar la lista completa.",
+                COLOR_WARN,
+            ),
         )
         .await?;
         return Ok(());
@@ -228,10 +249,13 @@ pub async fn play(
     let handler_lock = match ensure_joined(&ctx).await {
         Ok(handler) => handler,
         Err(error) => {
-            say_embed(
+            say_styled_embed(
                 ctx,
-                "❌ No se pudo entrar al canal de voz",
-                error.to_string(),
+                styled_embed(
+                    "❌ No se pudo entrar al canal de voz",
+                    error.to_string(),
+                    COLOR_ERROR,
+                ),
             )
             .await?;
             return Ok(());
@@ -250,10 +274,13 @@ pub async fn play(
         Err(error) => {
             ctx.data().stats.record_error(error.to_string()).await;
             warn!(error = %error, "yt-dlp extraction failed");
-            say_embed(
+            say_styled_embed(
                 ctx,
-                "❌ No se pudo resolver la consulta",
-                format!("{error}"),
+                styled_embed(
+                    "❌ No se pudo resolver la consulta",
+                    format!("{error}"),
+                    COLOR_ERROR,
+                ),
             )
             .await?;
             return Ok(());
@@ -276,19 +303,28 @@ pub async fn play(
     };
 
     if position <= 1 {
-        say_embed(
-            ctx,
+        let mut embed = styled_embed(
             "▶️ Reproduciendo ahora",
-            format!("**{}** ({duration_str})\n{}", built.title, built.url),
+            format!("[**{}**]({})", built.title, built.url),
+            COLOR_OK,
         )
-        .await?;
+        .field("Duración", &duration_str, true);
+        if let Some(thumb) = &built.thumbnail {
+            embed = embed.thumbnail(thumb.clone());
+        }
+        say_styled_embed(ctx, embed).await?;
     } else {
-        say_embed(
-            ctx,
-            format!("➕ Encolada (#{position})"),
-            format!("**{}** ({duration_str})\n{}", built.title, built.url),
+        let mut embed = styled_embed(
+            "➕ Añadida a la cola",
+            format!("[**{}**]({})", built.title, built.url),
+            COLOR_INFO,
         )
-        .await?;
+        .field("Duración", &duration_str, true)
+        .field("Posición", format!("#{position}"), true);
+        if let Some(thumb) = &built.thumbnail {
+            embed = embed.thumbnail(thumb.clone());
+        }
+        say_styled_embed(ctx, embed).await?;
     }
     Ok(())
 }
@@ -303,10 +339,13 @@ pub async fn playlist(
     ctx.defer().await?;
 
     if !is_playlist_url(&url) {
-        say_embed(
+        say_styled_embed(
             ctx,
-            "⚠️ URL inválida",
-            "Eso no parece una URL de playlist (falta `list=`).",
+            styled_embed(
+                "⚠️ URL inválida",
+                "Eso no parece una URL de playlist (falta `list=`).",
+                COLOR_WARN,
+            ),
         )
         .await?;
         return Ok(());
@@ -331,7 +370,15 @@ pub async fn playlist(
         Err(error) => {
             ctx.data().stats.record_error(error.to_string()).await;
             warn!(error = %error, "playlist listing failed");
-            say_embed(ctx, "❌ No se pudo leer la playlist", format!("{error}")).await?;
+            say_styled_embed(
+                ctx,
+                styled_embed(
+                    "❌ No se pudo leer la playlist",
+                    format!("{error}"),
+                    COLOR_ERROR,
+                ),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -368,7 +415,7 @@ pub async fn playlist(
         } else {
             "La playlist está vacía.".to_string()
         };
-        say_embed(ctx, "⚠️ Playlist vacía", msg).await?;
+        say_styled_embed(ctx, styled_embed("⚠️ Playlist vacía", msg, COLOR_WARN)).await?;
         return Ok(());
     }
 
@@ -392,7 +439,15 @@ pub async fn playlist(
             Err(error) => {
                 ctx.data().stats.record_error(error.to_string()).await;
                 warn!(error = %error, url = %first.url, "playlist first track failed");
-                say_embed(ctx, "❌ No se pudo iniciar la playlist", format!("{error}")).await?;
+                say_styled_embed(
+                    ctx,
+                    styled_embed(
+                        "❌ No se pudo iniciar la playlist",
+                        format!("{error}"),
+                        COLOR_ERROR,
+                    ),
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -403,12 +458,12 @@ pub async fn playlist(
                 first_result.used_fallback,
             )
             .await;
-        let BuiltTrack {
-            track,
-            title,
-            duration,
-            url,
-        } = build_track(http_client(&ctx), &first_result.output, Some(&first));
+        let built = build_track(http_client(&ctx), &first_result.output, Some(&first));
+        let track = built.track;
+        let title = built.title;
+        let duration = built.duration;
+        let url = built.url;
+        let thumbnail = built.thumbnail;
 
         {
             let mut handler = handler_lock.lock().await;
@@ -417,7 +472,7 @@ pub async fn playlist(
 
         let offered = requested_entries.len();
         let accepted = state.push_all(requested_entries, max_tracks);
-        (Some((title, duration, url)), offered, accepted)
+        (Some((title, duration, url, thumbnail)), offered, accepted)
     } else {
         let offered = requested_entries.len();
         let accepted = state.push_all(requested_entries, max_tracks);
@@ -427,19 +482,30 @@ pub async fn playlist(
     let queued = accepted + usize::from(started.is_some());
     let dropped = offered - accepted;
 
-    let (title_text, mut body) = match &started {
-        Some((title, duration, url)) => (
+    let (title_text, color, mut body, thumb) = match &started {
+        Some((title, duration, url, thumbnail)) => (
             "▶️ Playlist en reproducción".to_string(),
+            COLOR_OK,
             format!(
-                "**{name}**\nAhora: **{title}** ({})\n{url}",
+                "**{name}**\nAhora: [**{}**]({}) ({})",
+                title,
+                url,
                 format_duration_or_unknown(*duration)
             ),
+            thumbnail.clone(),
         ),
         None if queued == 0 => (
             "⚠️ Playlist no encolada".to_string(),
+            COLOR_WARN,
             format!("**{name}**\nLa cola está llena, no se pudo encolar."),
+            None,
         ),
-        None => ("➕ Playlist encolada".to_string(), format!("**{name}**")),
+        None => (
+            "➕ Playlist encolada".to_string(),
+            COLOR_INFO,
+            format!("**{name}**"),
+            None,
+        ),
     };
 
     let mut details = Vec::new();
@@ -459,7 +525,11 @@ pub async fn playlist(
         body.push_str(&format!("\n\n{}", details.join(" · ")));
     }
 
-    say_embed(ctx, title_text, body).await?;
+    let mut embed = styled_embed(title_text, body, color);
+    if let Some(thumb) = thumb {
+        embed = embed.thumbnail(thumb);
+    }
+    say_styled_embed(ctx, embed).await?;
     Ok(())
 }
 
@@ -474,21 +544,37 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
         .ok_or("Songbird no está inicializado.")?;
 
     let Some(handler_lock) = manager.get(guild_id) else {
-        say_embed(ctx, "ℹ️ Sin canal de voz", "No estoy en un canal de voz.").await?;
+        say_styled_embed(
+            ctx,
+            styled_embed(
+                "ℹ️ Sin canal de voz",
+                "No estoy en un canal de voz.",
+                COLOR_INFO,
+            ),
+        )
+        .await?;
         return Ok(());
     };
 
     let handler = handler_lock.lock().await;
     let queue = handler.queue();
     if queue.is_empty() {
-        say_embed(ctx, "ℹ️ Cola vacía", "La cola está vacía.").await?;
+        say_styled_embed(
+            ctx,
+            styled_embed("ℹ️ Cola vacía", "La cola está vacía.", COLOR_INFO),
+        )
+        .await?;
         return Ok(());
     }
 
     queue
         .skip()
         .map_err(|e| format!("No se pudo saltar la pista: {e}"))?;
-    say_embed(ctx, "⏭️ Pista saltada", "Se saltó la canción actual.").await?;
+    say_styled_embed(
+        ctx,
+        styled_embed("⏭️ Pista saltada", "Se saltó la canción actual.", COLOR_OK),
+    )
+    .await?;
     Ok(())
 }
 
@@ -510,14 +596,25 @@ pub async fn stop(ctx: Context<'_>) -> Result<(), Error> {
             Some(ctx.serenity_context().http.as_ref()),
         )
         .await?;
-        say_embed(
+        say_styled_embed(
             ctx,
-            "⏹️ Reproducción detenida",
-            "Se limpió la cola y me desconecté.",
+            styled_embed(
+                "⏹️ Reproducción detenida",
+                "Se limpió la cola y me desconecté.",
+                COLOR_WARN,
+            ),
         )
         .await?;
     } else {
-        say_embed(ctx, "ℹ️ Sin canal de voz", "No estoy en un canal de voz.").await?;
+        say_styled_embed(
+            ctx,
+            styled_embed(
+                "ℹ️ Sin canal de voz",
+                "No estoy en un canal de voz.",
+                COLOR_INFO,
+            ),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -532,15 +629,26 @@ pub async fn pause(ctx: Context<'_>) -> Result<(), Error> {
         .await
         .ok_or("Songbird no está inicializado.")?;
     let Some(handler_lock) = manager.get(guild_id) else {
-        say_embed(ctx, "ℹ️ Sin canal de voz", "No estoy en un canal de voz.").await?;
+        say_styled_embed(
+            ctx,
+            styled_embed(
+                "ℹ️ Sin canal de voz",
+                "No estoy en un canal de voz.",
+                COLOR_INFO,
+            ),
+        )
+        .await?;
         return Ok(());
     };
     let handler = handler_lock.lock().await;
     let Some(current) = handler.queue().current() else {
-        say_embed(
+        say_styled_embed(
             ctx,
-            "ℹ️ Nada en reproducción",
-            "No hay nada reproduciéndose ahora mismo.",
+            styled_embed(
+                "ℹ️ Nada en reproducción",
+                "No hay nada reproduciéndose ahora mismo.",
+                COLOR_INFO,
+            ),
         )
         .await?;
         return Ok(());
@@ -548,7 +656,11 @@ pub async fn pause(ctx: Context<'_>) -> Result<(), Error> {
     current
         .pause()
         .map_err(|e| format!("No se pudo pausar: {e}"))?;
-    say_embed(ctx, "⏸️ Pausado", "La reproducción se pausó.").await?;
+    say_styled_embed(
+        ctx,
+        styled_embed("⏸️ Pausado", "La reproducción se pausó.", COLOR_INFO),
+    )
+    .await?;
     Ok(())
 }
 
@@ -562,15 +674,26 @@ pub async fn resume(ctx: Context<'_>) -> Result<(), Error> {
         .await
         .ok_or("Songbird no está inicializado.")?;
     let Some(handler_lock) = manager.get(guild_id) else {
-        say_embed(ctx, "ℹ️ Sin canal de voz", "No estoy en un canal de voz.").await?;
+        say_styled_embed(
+            ctx,
+            styled_embed(
+                "ℹ️ Sin canal de voz",
+                "No estoy en un canal de voz.",
+                COLOR_INFO,
+            ),
+        )
+        .await?;
         return Ok(());
     };
     let handler = handler_lock.lock().await;
     let Some(current) = handler.queue().current() else {
-        say_embed(
+        say_styled_embed(
             ctx,
-            "ℹ️ Nada en reproducción",
-            "No hay nada reproduciéndose ahora mismo.",
+            styled_embed(
+                "ℹ️ Nada en reproducción",
+                "No hay nada reproduciéndose ahora mismo.",
+                COLOR_INFO,
+            ),
         )
         .await?;
         return Ok(());
@@ -578,7 +701,11 @@ pub async fn resume(ctx: Context<'_>) -> Result<(), Error> {
     current
         .play()
         .map_err(|e| format!("No se pudo reanudar: {e}"))?;
-    say_embed(ctx, "▶️ Reanudado", "La reproducción continúa.").await?;
+    say_styled_embed(
+        ctx,
+        styled_embed("▶️ Reanudado", "La reproducción continúa.", COLOR_OK),
+    )
+    .await?;
     Ok(())
 }
 
@@ -769,7 +896,15 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
         .await
         .ok_or("Songbird no está inicializado.")?;
     let Some(handler_lock) = manager.get(guild_id) else {
-        say_embed(ctx, "ℹ️ Sin canal de voz", "No estoy en un canal de voz.").await?;
+        say_styled_embed(
+            ctx,
+            styled_embed(
+                "ℹ️ Sin canal de voz",
+                "No estoy en un canal de voz.",
+                COLOR_INFO,
+            ),
+        )
+        .await?;
         return Ok(());
     };
 
@@ -780,7 +915,11 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
     let state = ctx.data().playlist_state(guild_id).await;
 
     if current_queue.is_empty() && state.is_empty() {
-        say_embed(ctx, "ℹ️ Cola vacía", "La cola está vacía.").await?;
+        say_styled_embed(
+            ctx,
+            styled_embed("ℹ️ Cola vacía", "La cola está vacía.", COLOR_INFO),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -823,7 +962,14 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
         lines.push(format!("…y {} más", total - listed));
     }
 
-    say_embed(ctx, "🎶 Cola de reproducción", lines[1..].join("\n")).await?;
+    let mut embed = styled_embed("🎶 Cola de reproducción", lines.join("\n"), COLOR_INFO);
+    if let Some(current) = current_queue.first() {
+        let meta = current.data::<TrackMeta>();
+        if let Some(thumb) = &meta.thumbnail {
+            embed = embed.thumbnail(thumb.clone());
+        }
+    }
+    say_styled_embed(ctx, embed).await?;
     Ok(())
 }
 
@@ -1136,8 +1282,11 @@ impl PrefetchTask {
 
     async fn notify(&self, message: String) {
         if let Some(channel_id) = self.state.notify_channel() {
-            let msg =
-                serenity::CreateMessage::new().embed(make_embed("⚠️ Aviso de playlist", message));
+            let msg = serenity::CreateMessage::new().embed(styled_embed(
+                "⚠️ Aviso de playlist",
+                message,
+                COLOR_WARN,
+            ));
             if let Err(error) = channel_id.send_message(self.http.clone(), msg).await {
                 warn!(error = %error, "failed to send playlist notification");
             }

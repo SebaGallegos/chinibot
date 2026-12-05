@@ -12,6 +12,8 @@ Bot de Discord que reproduce música en canales de voz desde URLs o búsquedas d
 - **Saltar, pausar y reanudar (`/skip`, `/pause`, `/resume`):** controla la pista actual sin salir del canal de voz.
 - **Detener y limpiar (`/stop`):** corta la reproducción, vacía la cola del servidor y desconecta al bot; también cancela las búsquedas que estuvieran en curso.
 - **Consultar la cola (`/queue`):** muestra la pista actual y las pendientes, con título y duración (hasta 10 entradas por vista).
+- **Mezclar la cola (`/shuffle`):** reorganiza al azar las pistas en espera (las que ya están en cola y las pendientes de una playlist), manteniendo la canción actual.
+- **Respuestas en español con embeds:** los mensajes del bot (reproducción, cola, avisos y errores) se muestran en español dentro de embeds de Discord, con miniatura cuando está disponible.
 - **Precarga eficiente:** resuelve la siguiente pista unos segundos antes de que termine la actual (30 s por defecto), con un máximo de dos extracciones de `yt-dlp` en paralelo; si una pista falla de forma transitoria tres veces seguidas, avisa y detiene la playlist.
 - **Limpieza automática por inactividad:** tras 3 minutos sin reproducción, libera la voz, la cola y los procesos `yt-dlp`/`ffmpeg` asociados.
 - **Streaming sin descargas locales:** el audio se envía por red directamente al reproductor de voz; en producción puede salir por un proxy SOCKS local sin afectar a Discord.
@@ -107,6 +109,7 @@ Al iniciarse registra los comandos globalmente e imprime `Logged in as <nombre>`
 | `/resume` | Reanuda la pista actual. |
 | `/stop` | Detiene la música, vacía la cola y desconecta al bot. |
 | `/queue` | Muestra la pista actual y las pendientes del servidor. |
+| `/shuffle` | Mezcla aleatoriamente las pistas en espera. |
 
 Ejemplos escritos en el chat de Discord:
 
@@ -116,7 +119,7 @@ Ejemplos escritos en el chat de Discord:
 /playlist url:https://www.youtube.com/playlist?list=PL123456789 limit:20
 ```
 
-Si introduces una URL de playlist en `/play`, el bot te pedirá que uses `/playlist` para expandirla. Los videos no disponibles se omiten y se notifica en el canal; las pistas de una playlist se resuelven poco antes de que suene cada una, no todas de golpe.
+Si introduces una URL de playlist en `/play`, el bot te indicará que uses `/playlist` para expandirla. Los videos no disponibles se omiten y se notifica en el canal; las pistas de una playlist se resuelven poco antes de que suene cada una, no todas de golpe.
 
 ## Documentación
 

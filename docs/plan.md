@@ -35,7 +35,9 @@ Estado: fases 1-5 completadas; fases 6 y 7 en curso.
 - [x] Eliminar la doble ejecución de `yt-dlp` por `/play`; ahora se hace un solo `query(1)` y se reutilizan URL/headers (`src/commands/music.rs`).
 - [x] Registrar `elapsed_ms` de la extracción de metadatos en los logs.
 - [x] Fijar `youtube:player_client=visionos` en `/etc/yt-dlp.conf`: sin JS challenge ni PO token, extracción de ~6-7 s (antes ~16-18 s). Fallback a clientes default en el código.
-- [ ] Añadir `warp-proxy.service` para reconectar WARP tras reboot.
+- [ ] Endurecer/limpiar `warp-proxy.service` y validar reconexión WARP tras reboot (hay drop-in/duplicados pendientes de revisar).
+- [ ] Definir remediación ante bot-check por egress WARP (scripts `oci-healthcheck/diagnostics/warp-remediate` creados en repo; falta validar en OCI y decidir timer).
+- [ ] Actualizar `bgutil-pot` (server + plugin, misma versión) y verificar compatibilidad.
 - [ ] Medir latencia antes/después de las optimizaciones.
 
 ## Fase 7: Playlists con prefetch (implementado, pendiente prueba manual)

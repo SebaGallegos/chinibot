@@ -139,6 +139,17 @@ impl GuildPlaylist {
             .collect()
     }
 
+    /// Shuffles pending (not yet resolved) tracks in place. Returns the number of shuffled tracks.
+    pub fn shuffle(&self) -> usize {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let len = pending.len();
+        if len > 1 {
+            let slice = pending.make_contiguous();
+            fastrand::shuffle(slice);
+        }
+        len
+    }
+
     pub fn len(&self) -> usize {
         self.pending
             .lock()

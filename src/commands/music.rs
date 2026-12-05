@@ -534,6 +534,84 @@ pub async fn playlist(
 }
 
 #[poise::command(slash_command, guild_only)]
+/// Mezcla aleatoriamente la cola
+pub async fn shuffle(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = ctx
+        .guild_id()
+        .ok_or("Este comando solo se puede usar en un servidor.")?;
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .ok_or("Songbird no está inicializado.")?;
+
+    let Some(handler_lock) = manager.get(guild_id) else {
+        say_styled_embed(
+            ctx,
+            styled_embed(
+                "ℹ️ Sin canal de voz",
+                "No estoy en un canal de voz.",
+                COLOR_INFO,
+            ),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    // Shuffle Songbird's queued tracks (keep the current one at index 0).
+    let (queued_count, shuffled_queued) = {
+        let handler = handler_lock.lock().await;
+        let q = handler.queue();
+        let len = q.len();
+        let shuffled = if len > 2 {
+            q.modify_queue(|queue| {
+                // queue[0] is the current track; shuffle the rest in place.
+                let mut rest: Vec<_> = queue.drain(1..).collect();
+                fastrand::shuffle(&mut rest);
+                for track in rest {
+                    queue.push_back(track);
+                }
+            });
+            true
+        } else {
+            false
+        };
+        (len, shuffled)
+    };
+
+    let state = ctx.data().playlist_state(guild_id).await;
+    let shuffled_pending = state.shuffle();
+
+    if queued_count == 0 && shuffled_pending == 0 {
+        say_styled_embed(
+            ctx,
+            styled_embed("ℹ️ Cola vacía", "No hay pistas para mezclar.", COLOR_INFO),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if shuffled_queued {
+        parts.push(format!("{} en cola", queued_count.saturating_sub(1)));
+    }
+    if shuffled_pending > 1 {
+        parts.push(format!("{shuffled_pending} pendientes de playlist"));
+    }
+
+    let detail = if parts.is_empty() {
+        if queued_count <= 1 && shuffled_pending <= 1 {
+            "No había suficientes pistas para mezclar (se necesita más de 1).".to_string()
+        } else {
+            "No había pistas para mezclar.".to_string()
+        }
+    } else {
+        format!("Mezcladas: {}.", parts.join(" + "))
+    };
+
+    say_styled_embed(ctx, styled_embed("🔀 Cola mezclada", detail, COLOR_OK)).await?;
+    Ok(())
+}
+
+#[poise::command(slash_command, guild_only)]
 /// Salta la canción actual
 pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx

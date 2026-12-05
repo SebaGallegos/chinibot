@@ -670,6 +670,7 @@ name = "discord-music-bot"
 version = "0.1.0"
 dependencies = [
  "dotenvy",
+ "fastrand",
  "poise",
  "reqwest",
  "serde_json",
